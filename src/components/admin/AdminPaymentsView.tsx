@@ -304,41 +304,58 @@ export const AdminPaymentsView: React.FC<AdminPaymentsViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {earnings.map((e) => (
-                  <tr key={e.id} className="hover:bg-slate-50/50">
-                    <td className="px-5 py-3.5 font-semibold text-slate-900">{e.userName}</td>
-                    <td className="px-4 py-3.5 text-slate-700 max-w-[200px] truncate">
-                      {e.projectName}
-                    </td>
-                    <td className="px-4 py-3.5 font-bold text-slate-900">
-                      ${e.amount.toFixed(2)} {e.currency}
-                    </td>
-                    <td className="px-4 py-3.5">
-                      <Badge variant={e.status === 'Available' ? 'green' : 'gray'}>
-                        ● {e.status}
-                      </Badge>
-                    </td>
-                    <td className="px-4 py-3.5 text-slate-500 whitespace-nowrap">
-                      {e.paymentDate}
-                    </td>
-                    <td className="px-4 py-3.5 text-slate-500 italic max-w-xs truncate">
-                      {e.notes || '—'}
-                    </td>
-                    <td className="px-4 py-3.5 text-right whitespace-nowrap">
-                      {e.status === 'Available' ? (
-                        <button
-                          type="button"
-                          onClick={() => updateEarningStatus(e.id, 'Paid')}
-                          className="text-[11px] text-purple-600 hover:text-purple-800 font-semibold"
-                        >
-                          Mark as Paid Direct
-                        </button>
-                      ) : (
-                        <span className="text-[11px] text-slate-400">Settled</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                {earnings.map((e) => {
+                  const formattedTs = e.createdAt ? new Date(e.createdAt).toLocaleString() : e.paymentDate;
+                  return (
+                    <tr key={e.id} className="hover:bg-slate-50/50">
+                      <td className="px-5 py-3.5 font-semibold text-slate-900">
+                        <div>
+                          <span>{e.userName}</span>
+                          {e.userEmail && (
+                            <span className="block text-[10px] font-mono text-slate-400">
+                              {e.userEmail}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3.5 text-slate-700 max-w-[200px]">
+                        <span className="block truncate">{e.projectName}</span>
+                        {e.source === 'admin_bulk_credit' && (
+                          <span className="inline-block mt-0.5 text-[10px] font-semibold px-1.5 py-0.2 rounded bg-purple-50 text-purple-700 border border-purple-200">
+                            Bulk Admin Credit
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3.5 font-bold text-slate-900 tabular-nums">
+                        ${e.amount.toFixed(2)} {e.currency}
+                      </td>
+                      <td className="px-4 py-3.5">
+                        <Badge variant={e.status === 'Available' ? 'green' : 'gray'}>
+                          ● {e.status}
+                        </Badge>
+                      </td>
+                      <td className="px-4 py-3.5 text-slate-500 whitespace-nowrap tabular-nums">
+                        {formattedTs}
+                      </td>
+                      <td className="px-4 py-3.5 text-slate-500 italic max-w-xs truncate">
+                        {e.notes || '—'}
+                      </td>
+                      <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                        {e.status === 'Available' ? (
+                          <button
+                            type="button"
+                            onClick={() => updateEarningStatus(e.id, 'Paid')}
+                            className="text-[11px] text-purple-600 hover:text-purple-800 font-semibold"
+                          >
+                            Mark as Paid Direct
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">Settled</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

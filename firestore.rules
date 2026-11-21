@@ -53,6 +53,39 @@ service cloud.firestore {
       allow delete: if true;
     }
 
+    // Contributor earnings ledger & admin-issued earning credits
+    match /earnings/{earningId} {
+      allow read: if true;
+      allow create: if earningId.matches('^[a-zA-Z0-9_\\-]+$')
+        && earningId.size() <= 128
+        && request.resource.data.keys().hasAll(['id', 'userId', 'userEmail', 'projectName', 'amount', 'currency', 'status', 'paymentDate', 'createdAt'])
+        && request.resource.data.id is string && request.resource.data.id.size() <= 128
+        && request.resource.data.userId is string && request.resource.data.userId.size() <= 128
+        && request.resource.data.userEmail is string && request.resource.data.userEmail.size() <= 320
+        && request.resource.data.projectName is string && request.resource.data.projectName.size() > 0 && request.resource.data.projectName.size() <= 300
+        && request.resource.data.amount is number && request.resource.data.amount > 0
+        && request.resource.data.status in ['Available', 'Paid', 'Processing'];
+      allow update: if earningId.matches('^[a-zA-Z0-9_\\-]+$')
+        && earningId.size() <= 128
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.amount == resource.data.amount
+        && request.resource.data.status in ['Available', 'Paid', 'Processing'];
+      allow delete: if false;
+    }
+
+    // Idempotent bulk credit batch logs
+    match /bulk_credit_batches/{batchId} {
+      allow read: if true;
+      allow create: if batchId.matches('^[a-zA-Z0-9_\\-]+$')
+        && batchId.size() <= 128
+        && request.resource.data.keys().hasAll(['batchId', 'projectName', 'amountPerUser', 'totalCreditedAmount', 'createdAt'])
+        && request.resource.data.batchId is string && request.resource.data.batchId.size() <= 128
+        && request.resource.data.projectName is string && request.resource.data.projectName.size() <= 300
+        && request.resource.data.amountPerUser is number && request.resource.data.amountPerUser > 0
+        && request.resource.data.totalCreditedAmount is number && request.resource.data.totalCreditedAmount >= 0;
+      allow update, delete: if false;
+    }
+
     // System configuration and maintenance status
     match /system/{docId} {
       allow read: if true;

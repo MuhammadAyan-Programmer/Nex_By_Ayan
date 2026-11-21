@@ -24,9 +24,22 @@ import {
   query,
   orderBy,
   limit,
+  where,
+  writeBatch,
+  runTransaction,
 } from 'firebase/firestore';
 import type { Firestore } from 'firebase/firestore';
-import type { UserProfile, ProjectApplication, Project, MaintenanceConfig, QuickTask, QuickTaskSubmission, ProjectPaymentRecord } from '../types';
+import type {
+  UserProfile,
+  ProjectApplication,
+  Project,
+  MaintenanceConfig,
+  QuickTask,
+  QuickTaskSubmission,
+  ProjectPaymentRecord,
+  ContributorEarning,
+  BulkCreditBatchResponse,
+} from '../types';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 // Initialize Firebase safely
@@ -691,6 +704,143 @@ export function subscribeToQuickTaskSubmissionsFirestore(
   }
 }
 
+/**
+ * Delete a single quick task submission from Firebase Firestore
+ */
+export async function deleteQuickTaskSubmissionFromFirestore(submissionId: string): Promise<boolean> {
+  if (isQuotaExhausted()) return false;
+  const path = `quick_task_submissions/${submissionId}`;
+  return withTimeout(
+    (async () => {
+      try {
+        await deleteDoc(doc(db, 'quick_task_submissions', submissionId));
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, path);
+        return false;
+      }
+    })(),
+    2500,
+    false
+  );
+}
+
+/**
+ * Cascade-delete all quick task submissions matching a taskId from Firebase Firestore
+ */
+export async function deleteQuickTaskSubmissionsForTaskFromFirestore(taskId: string): Promise<number> {
+  if (isQuotaExhausted()) return 0;
+  const path = 'quick_task_submissions';
+  return withTimeout(
+    (async () => {
+      try {
+        const q = query(collection(db, 'quick_task_submissions'), where('taskId', '==', taskId));
+        const snapshot = await getDocs(q);
+        if (snapshot.empty) return 0;
+        let deleted = 0;
+        const docs = snapshot.docs;
+        for (let i = 0; i < docs.length; i += 450) {
+          const batch = writeBatch(db);
+          const slice = docs.slice(i, i + 450);
+          slice.forEach((d) => batch.delete(d.ref));
+          await batch.commit();
+          deleted += slice.length;
+        }
+        return deleted;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, path);
+        return 0;
+      }
+    })(),
+    4000,
+    0
+  );
+}
+
+/**
+ * Delete ALL documents in quick_tasks and quick_task_submissions collections from Firebase Firestore
+ */
+export async function clearAllQuickTasksAndSubmissionsFromFirestore(): Promise<{
+  deletedTasks: number;
+  deletedSubmissions: number;
+}> {
+  if (isQuotaExhausted()) return { deletedTasks: 0, deletedSubmissions: 0 };
+  return withTimeout(
+    (async () => {
+      let deletedTasks = 0;
+      let deletedSubmissions = 0;
+      try {
+        const [taskSnap, subSnap] = await Promise.all([
+          getDocs(collection(db, 'quick_tasks')),
+          getDocs(collection(db, 'quick_task_submissions')),
+        ]);
+
+        const subDocs = subSnap.docs;
+        for (let i = 0; i < subDocs.length; i += 450) {
+          const batch = writeBatch(db);
+          const slice = subDocs.slice(i, i + 450);
+          slice.forEach((d) => batch.delete(d.ref));
+          await batch.commit();
+          deletedSubmissions += slice.length;
+        }
+
+        const taskDocs = taskSnap.docs;
+        for (let i = 0; i < taskDocs.length; i += 450) {
+          const batch = writeBatch(db);
+          const slice = taskDocs.slice(i, i + 450);
+          slice.forEach((d) => batch.delete(d.ref));
+          await batch.commit();
+          deletedTasks += slice.length;
+        }
+
+        return { deletedTasks, deletedSubmissions };
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, 'quick_tasks');
+        return { deletedTasks, deletedSubmissions };
+      }
+    })(),
+    5000,
+    { deletedTasks: 0, deletedSubmissions: 0 }
+  );
+}
+
+/**
+ * One-time distributed reset for pre-existing quick tasks & submissions in Firestore.
+ * Uses system/quick_tasks_purged_v1 marker so future tasks created by admin are preserved.
+ */
+export async function ensureQuickTasksResetOnceInFirestore(): Promise<boolean> {
+  if (isQuotaExhausted()) return false;
+  const markerRef = doc(db, 'system', 'quick_tasks_purged_v1');
+  return withTimeout(
+    (async () => {
+      try {
+        let alreadyPurged = false;
+        try {
+          const serverSnap = await getDocFromServer(markerRef);
+          alreadyPurged = serverSnap.exists();
+        } catch {
+          const cacheSnap = await getDoc(markerRef);
+          alreadyPurged = cacheSnap.exists();
+        }
+        if (alreadyPurged) {
+          return false;
+        }
+        await clearAllQuickTasksAndSubmissionsFromFirestore();
+        await setDoc(markerRef, {
+          purgedAt: new Date().toISOString(),
+          version: 1,
+        });
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, 'system/quick_tasks_purged_v1');
+        return false;
+      }
+    })(),
+    6000,
+    false
+  );
+}
+
 // --- Firestore Project Payment Records Helpers (Admin Notebook) ---
 
 /**
@@ -703,7 +853,24 @@ export async function saveProjectPaymentRecordToFirestore(record: ProjectPayment
     (async () => {
       try {
         const docRef = doc(db, 'project_payment_records', record.id);
-        await setDoc(docRef, record, { merge: true });
+        const cleanRecord: Record<string, any> = {
+          id: record.id,
+          projectName: record.projectName || '',
+          projectBatch: record.projectBatch || '',
+          totalTasksSubmitted: Number(record.totalTasksSubmitted) || 0,
+          totalPaymentDistributed: Number(record.totalPaymentDistributed) || 0,
+          paymentDate: record.paymentDate || new Date().toISOString().split('T')[0],
+          createdAt: record.createdAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          createdBy: record.createdBy || 'admin',
+        };
+        if (record.totalApprovedTasks !== undefined && record.totalApprovedTasks !== null && !isNaN(Number(record.totalApprovedTasks))) {
+          cleanRecord.totalApprovedTasks = Number(record.totalApprovedTasks);
+        }
+        if (record.additionalNotes) {
+          cleanRecord.additionalNotes = String(record.additionalNotes);
+        }
+        await setDoc(docRef, cleanRecord, { merge: true });
         return true;
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, path);
@@ -794,6 +961,182 @@ export function subscribeToProjectPaymentRecordsFirestore(
           }
         });
         onUpdate(records);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, path);
+        if (onError) onError(error);
+      }
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+    return () => {};
+  }
+}
+
+// --- Firestore Contributor Earnings & Bulk Credit Helpers ---
+
+function sanitizeEarningForFirestore(earning: ContributorEarning): Record<string, any> {
+  const clean: Record<string, any> = {
+    id: String(earning.id),
+    userId: String(earning.userId),
+    userName: String(earning.userName || ''),
+    userEmail: String(earning.userEmail || '').toLowerCase().trim(),
+    projectId: String(earning.projectId || 'proj-custom'),
+    projectName: String(earning.projectName || ''),
+    amount: Number(earning.amount) || 0,
+    currency: String(earning.currency || 'USD'),
+    status: earning.status || 'Available',
+    paymentDate: earning.paymentDate || new Date().toISOString().split('T')[0],
+    createdAt: earning.createdAt || new Date().toISOString(),
+  };
+  if (earning.creditedBy) clean.creditedBy = String(earning.creditedBy);
+  if (earning.source) clean.source = String(earning.source);
+  if (earning.batchId) clean.batchId = String(earning.batchId);
+  if (earning.notes) clean.notes = String(earning.notes);
+  return clean;
+}
+
+/**
+ * Save a single contributor earning record to Firebase Firestore
+ */
+export async function saveEarningToFirestore(earning: ContributorEarning): Promise<boolean> {
+  if (isQuotaExhausted()) return false;
+  const path = `earnings/${earning.id}`;
+  return withTimeout(
+    (async () => {
+      try {
+        const docRef = doc(db, 'earnings', earning.id);
+        await setDoc(docRef, sanitizeEarningForFirestore(earning), { merge: true });
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, path);
+        return false;
+      }
+    })(),
+    2500,
+    false
+  );
+}
+
+/**
+ * Persist bulk credited earnings atomically per-user using Firestore transactions
+ */
+export async function saveBulkEarningsAtomicallyToFirestore(
+  earningsList: ContributorEarning[],
+  batchSummary?: BulkCreditBatchResponse
+): Promise<boolean> {
+  if (isQuotaExhausted()) return false;
+  return withTimeout(
+    (async () => {
+      try {
+        for (const item of earningsList) {
+          const docRef = doc(db, 'earnings', item.id);
+          await runTransaction(db, async (tx) => {
+            const existingSnap = await tx.get(docRef);
+            if (!existingSnap.exists()) {
+              tx.set(docRef, sanitizeEarningForFirestore(item));
+            }
+          });
+        }
+
+        if (batchSummary && batchSummary.batchId) {
+          const batchDocRef = doc(db, 'bulk_credit_batches', batchSummary.batchId);
+          await runTransaction(db, async (tx) => {
+            const existingBatch = await tx.get(batchDocRef);
+            if (!existingBatch.exists()) {
+              tx.set(batchDocRef, {
+                batchId: batchSummary.batchId,
+                projectName: batchSummary.projectName,
+                amountPerUser: Number(batchSummary.amountPerUser) || 0,
+                totalCreditedAmount: Number(batchSummary.totalCreditedAmount) || 0,
+                creditedBy: earningsList[0]?.creditedBy || 'admin',
+                createdAt: batchSummary.createdAt || new Date().toISOString(),
+                succeededCount: batchSummary.succeeded.length,
+                failedCount: batchSummary.failed.length,
+                succeeded: batchSummary.succeeded.map((s) => ({
+                  email: s.email,
+                  userId: s.userId || '',
+                  userName: s.userName || '',
+                  amount: Number(s.amount) || 0,
+                  status: s.status,
+                })),
+                failed: batchSummary.failed.map((f) => ({
+                  email: f.email,
+                  status: f.status,
+                  reason: f.reason || '',
+                })),
+              });
+            }
+          });
+        }
+        return true;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, 'earnings');
+        return false;
+      }
+    })(),
+    5000,
+    false
+  );
+}
+
+/**
+ * Fetch all earnings records from Firebase Firestore
+ */
+export async function fetchEarningsFromFirestore(): Promise<ContributorEarning[]> {
+  if (isQuotaExhausted()) return [];
+  const path = 'earnings';
+  return withTimeout(
+    (async () => {
+      try {
+        const col = collection(db, 'earnings');
+        const snapshot = await getDocs(col);
+        const list: ContributorEarning[] = [];
+        snapshot.forEach((d) => {
+          const data = d.data() as ContributorEarning;
+          if (data && (data.id || d.id) && typeof data.amount === 'number') {
+            list.push({
+              ...data,
+              id: data.id || d.id,
+            });
+          }
+        });
+        return list;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.LIST, path);
+        return [];
+      }
+    })(),
+    2500,
+    []
+  );
+}
+
+/**
+ * Subscribe to real-time contributor earnings updates in Firebase Firestore
+ */
+export function subscribeToEarningsFirestore(
+  onUpdate: (earnings: ContributorEarning[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  if (isQuotaExhausted()) return () => {};
+  const path = 'earnings';
+  try {
+    const col = collection(db, 'earnings');
+    return onSnapshot(
+      col,
+      (snapshot) => {
+        const list: ContributorEarning[] = [];
+        snapshot.forEach((d) => {
+          const data = d.data() as ContributorEarning;
+          if (data && (data.id || d.id) && typeof data.amount === 'number') {
+            list.push({
+              ...data,
+              id: data.id || d.id,
+            });
+          }
+        });
+        onUpdate(list);
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, path);

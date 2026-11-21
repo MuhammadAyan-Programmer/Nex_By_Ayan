@@ -39,8 +39,17 @@ export const EarningsView: React.FC<EarningsViewProps> = ({ onNavigate }) => {
 
   if (!currentUser) return null;
 
-  const myEarnings = earnings.filter((e) => e.userId === currentUser.id);
-  const myWithdrawals = withdrawals.filter((w) => w.userId === currentUser.id);
+  const normEmail = currentUser.email.toLowerCase();
+  const myEarnings = earnings.filter(
+    (e) =>
+      e.userId === currentUser.id ||
+      (e.userEmail && e.userEmail.toLowerCase() === normEmail)
+  );
+  const myWithdrawals = withdrawals.filter(
+    (w) =>
+      w.userId === currentUser.id ||
+      (w.userEmail && w.userEmail.toLowerCase() === normEmail)
+  );
   const myPaymentMethods = paymentMethods.filter((pm) => pm.userId === currentUser.id);
 
   const handleWithdrawSubmit = (e: React.FormEvent) => {
@@ -189,23 +198,41 @@ export const EarningsView: React.FC<EarningsViewProps> = ({ onNavigate }) => {
                   </td>
                 </tr>
               ) : (
-                myEarnings.map((earn) => (
-                  <tr key={earn.id} className="hover:bg-slate-50/50">
-                    <td className="px-5 py-3 font-semibold text-slate-900">{earn.projectName}</td>
-                    <td className="px-4 py-3 font-bold text-slate-900">
-                      ${earn.amount.toFixed(2)} {earn.currency}
-                    </td>
-                    <td className="px-4 py-3">
-                      <Badge variant={earn.status === 'Available' ? 'green' : 'gray'}>
-                        ● {earn.status}
-                      </Badge>
-                    </td>
-                    <td className="px-4 py-3 text-slate-500">{earn.paymentDate}</td>
-                    <td className="px-4 py-3 text-slate-500 italic max-w-xs truncate">
-                      {earn.notes || 'Milestone verified'}
-                    </td>
-                  </tr>
-                ))
+                myEarnings.map((earn) => {
+                  const isAdminCredit =
+                    earn.source === 'admin_bulk_credit' || earn.source === 'admin_manual_credit';
+                  const formattedDateTime = earn.createdAt
+                    ? new Date(earn.createdAt).toLocaleString()
+                    : earn.paymentDate;
+                  return (
+                    <tr key={earn.id} className="hover:bg-slate-50/50">
+                      <td className="px-5 py-3 font-semibold text-slate-900">
+                        <div className="flex flex-col gap-0.5">
+                          <span>{earn.projectName}</span>
+                          {isAdminCredit && (
+                            <span className="inline-flex items-center w-fit text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              Admin-Issued Earning Credit
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 font-bold text-slate-900 tabular-nums">
+                        ${earn.amount.toFixed(2)} {earn.currency}
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge variant={earn.status === 'Available' ? 'green' : 'gray'}>
+                          ● {earn.status}
+                        </Badge>
+                      </td>
+                      <td className="px-4 py-3 text-slate-500 whitespace-nowrap tabular-nums">
+                        {formattedDateTime}
+                      </td>
+                      <td className="px-4 py-3 text-slate-500 italic max-w-xs truncate">
+                        {earn.notes || (isAdminCredit ? 'Admin-issued earning credit' : 'Milestone verified')}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

@@ -136,6 +136,45 @@
         "createdAt": { "type": "string", "description": "Creation timestamp" }
       },
       "required": ["id", "projectName", "projectBatch", "totalTasksSubmitted", "totalPaymentDistributed", "paymentDate", "createdAt"]
+    },
+    "Earning": {
+      "title": "Earning",
+      "description": "Individual contributor earning transaction credited to a user account",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique earning transaction ID" },
+        "userId": { "type": "string", "description": "Recipient user ID" },
+        "userName": { "type": "string", "description": "Recipient full name" },
+        "userEmail": { "type": "string", "format": "email", "description": "Recipient email address" },
+        "projectId": { "type": "string", "description": "Associated project ID" },
+        "projectName": { "type": "string", "description": "Associated project name" },
+        "amount": { "type": "number", "description": "Credited USD amount" },
+        "currency": { "type": "string", "description": "Currency code (USD)" },
+        "status": { "type": "string", "enum": ["Available", "Paid", "Processing"], "description": "Earning availability status" },
+        "paymentDate": { "type": "string", "description": "Transaction date (YYYY-MM-DD)" },
+        "createdAt": { "type": "string", "description": "Transaction ISO timestamp" },
+        "creditedBy": { "type": "string", "description": "Administrator email who credited the earning" },
+        "source": { "type": "string", "enum": ["admin_bulk_credit", "admin_manual_credit", "milestone"], "description": "Origin of earning credit" },
+        "batchId": { "type": "string", "description": "Bulk credit batch identifier if issued via bulk credit" },
+        "notes": { "type": "string", "description": "Transaction description or administrative note" }
+      },
+      "required": ["id", "userId", "userEmail", "projectName", "amount", "currency", "status", "paymentDate", "createdAt"]
+    },
+    "BulkCreditBatch": {
+      "title": "BulkCreditBatch",
+      "description": "Idempotent record of an admin-issued bulk earning credit batch",
+      "type": "object",
+      "properties": {
+        "batchId": { "type": "string", "description": "Unique idempotency batch ID" },
+        "projectName": { "type": "string", "description": "Project name credited" },
+        "amountPerUser": { "type": "number", "description": "USD amount credited per valid user" },
+        "totalCreditedAmount": { "type": "number", "description": "Total USD credited across valid users" },
+        "successCount": { "type": "number", "description": "Count of successful user credits" },
+        "failedCount": { "type": "number", "description": "Count of skipped/failed emails" },
+        "creditedBy": { "type": "string", "description": "Administrator email" },
+        "createdAt": { "type": "string", "description": "Execution ISO timestamp" }
+      },
+      "required": ["batchId", "projectName", "amountPerUser", "totalCreditedAmount", "createdAt"]
     }
   },
   "firestore": {
@@ -162,6 +201,14 @@
     "/project_payment_records/{recordId}": {
       "schema": "#/entities/ProjectPaymentRecord",
       "description": "Admin-only manual project payment history records"
+    },
+    "/earnings/{earningId}": {
+      "schema": "#/entities/Earning",
+      "description": "Individual contributor earnings ledger and admin-issued credits"
+    },
+    "/bulk_credit_batches/{batchId}": {
+      "schema": "#/entities/BulkCreditBatch",
+      "description": "Idempotent bulk earning credit batch audit log"
     },
     "/system/{docId}": {
       "schema": "#/entities/SystemConfig",

@@ -175,6 +175,9 @@ export const AdminProjectPaymentRecordsView: React.FC = () => {
 
         if (res.success) {
           setIsModalOpen(false);
+          setSearchTerm('');
+          setSelectedBatchFilter('all');
+          setDateFilter('');
         } else {
           setFormError(res.message || 'Failed to save record');
         }

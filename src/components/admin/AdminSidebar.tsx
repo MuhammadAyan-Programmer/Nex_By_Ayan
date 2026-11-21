@@ -14,6 +14,7 @@ import {
   Wrench,
   Zap,
   BookOpen,
+  DollarSign,
 } from 'lucide-react';
 import { LogoIcon } from '../common/Logo';
 
@@ -26,6 +27,7 @@ export type AdminTab =
   | 'approved-contributors'
   | 'project-updates'
   | 'payments'
+  | 'bulk-earning-credit'
   | 'project-payment-records'
   | 'maintenance'
   | 'settings';
@@ -87,6 +89,11 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
       label: 'Payments & Withdrawals',
       icon: Wallet,
       badge: pendingWithdrawals > 0 ? pendingWithdrawals : undefined,
+    },
+    {
+      id: 'bulk-earning-credit',
+      label: 'Bulk Earning Credit',
+      icon: DollarSign,
     },
     {
       id: 'project-payment-records',

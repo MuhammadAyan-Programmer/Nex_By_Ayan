@@ -1,6 +1,7 @@
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import path from 'path';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import {
   db,
@@ -17,6 +18,7 @@ import type {
   StoredQuickTask,
   StoredQuickTaskSubmission,
   StoredProjectPaymentRecord,
+  StoredEarning,
 } from './server/db.ts';
 import {
   sendVerificationEmail,
@@ -53,6 +55,120 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// =================== SERVER-SIDE AUTHENTICATION HELPERS ===================
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface SessionPayload {
+  uid: string;
+  email: string;
+  role: 'admin' | 'contributor';
+  iat: number;
+  exp: number;
+}
+
+function signSessionToken(user: { id: string; email: string; role?: string }): string {
+  const now = Date.now();
+  const payload: SessionPayload = {
+    uid: user.id,
+    email: user.email.toLowerCase(),
+    role: user.role === 'admin' ? 'admin' : 'contributor',
+    iat: now,
+    exp: now + SESSION_TTL_MS,
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(encodedPayload)
+    .digest('base64url');
+  return `${encodedPayload}.${signature}`;
+}
+
+function verifySessionToken(token: string): SessionPayload | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [encodedPayload, signature] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', SESSION_SECRET)
+      .update(encodedPayload)
+      .digest('base64url');
+    const sigBuf = Buffer.from(signature);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as SessionPayload;
+    if (!parsed || !parsed.uid || !parsed.email || Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveAuthenticatedUser(req: Request): Promise<StoredUser | null> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  const payload = verifySessionToken(token);
+  if (!payload) return null;
+  const user = (await db.getUserById(payload.uid)) || (await db.getUserByEmail(payload.email));
+  if (!user || user.status === 'suspended') return null;
+  return user;
+}
+
+async function requireAuth(req: Request, res: Response, next: NextFunction) {
+  const user = await resolveAuthenticatedUser(req);
+  if (!user) {
+    return res.status(401).json({
+      success: false,
+      code: 'AUTH_REQUIRED',
+      message: 'Authentication required. Please verify your session to continue.',
+    });
+  }
+  (req as any).authUser = user;
+  next();
+}
+
+async function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  const user = await resolveAuthenticatedUser(req);
+  if (!user) {
+    return res.status(401).json({
+      success: false,
+      code: 'AUTH_REQUIRED',
+      message: 'Admin authentication required. Please re-enter your admin password to continue.',
+    });
+  }
+  if (user.role !== 'admin') {
+    return res.status(403).json({
+      success: false,
+      code: 'FORBIDDEN',
+      message: 'Administrator privileges are required to perform this action.',
+    });
+  }
+  (req as any).authUser = user;
+  next();
+}
+
+function parseEmailTokens(input: unknown): string[] {
+  if (Array.isArray(input)) {
+    return input
+      .flatMap((v) => String(v || '').split(/[\s,;]+/))
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (typeof input === 'string') {
+    return input
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
 
 // =================== API ROUTER ===================
 const apiRouter = express.Router();
@@ -180,9 +296,15 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
   }
 
   const { password: _, ...safeUser } = user;
+  const token = signSessionToken({
+    id: user.id,
+    email: user.email,
+    role: user.role || 'contributor',
+  });
   return res.json({
     success: true,
     role: user.role || 'contributor',
+    token,
     user: safeUser,
   });
 });
@@ -1065,7 +1187,21 @@ apiRouter.put('/quick-tasks/:id', async (req: Request, res: Response) => {
   }
 });
 
-// DELETE /api/quick-tasks/:id - Delete quick task
+// DELETE /api/quick-tasks - Remove all quick tasks and all associated submissions
+apiRouter.delete('/quick-tasks', async (_req: Request, res: Response) => {
+  try {
+    const result = await db.clearAllQuickTasksAndSubmissions();
+    res.json({
+      success: true,
+      ...result,
+      message: 'All quick tasks and associated submissions removed successfully.',
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// DELETE /api/quick-tasks/:id - Delete quick task and cascade-delete its submissions
 apiRouter.delete('/quick-tasks/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -1073,7 +1209,7 @@ apiRouter.delete('/quick-tasks/:id', async (req: Request, res: Response) => {
     if (!deleted) {
       return res.status(404).json({ success: false, message: 'Quick task not found' });
     }
-    res.json({ success: true, message: 'Quick task deleted successfully.' });
+    res.json({ success: true, message: 'Quick task and associated submissions deleted successfully.' });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -1256,6 +1392,39 @@ apiRouter.post('/project-payment-records', async (req: Request, res: Response) =
   }
 });
 
+// POST /api/project-payment-records/sync - Sync client-side records to server
+apiRouter.post('/project-payment-records/sync', async (req: Request, res: Response) => {
+  try {
+    const { records } = req.body || {};
+    const list = Array.isArray(records) ? records : [];
+    for (const r of list) {
+      if (!r || !r.id || !r.projectName || !r.projectBatch) continue;
+      const existing = await db.getProjectPaymentRecordById(r.id);
+      if (!existing) {
+        await db.createProjectPaymentRecord({
+          id: r.id,
+          projectName: String(r.projectName).trim(),
+          projectBatch: String(r.projectBatch).trim(),
+          totalTasksSubmitted: Math.max(0, Math.floor(Number(r.totalTasksSubmitted) || 0)),
+          totalApprovedTasks:
+            r.totalApprovedTasks !== undefined && r.totalApprovedTasks !== null && !isNaN(Number(r.totalApprovedTasks))
+              ? Math.max(0, Math.floor(Number(r.totalApprovedTasks)))
+              : undefined,
+          totalPaymentDistributed: Math.max(0, Number(r.totalPaymentDistributed) || 0),
+          paymentDate: String(r.paymentDate || new Date().toISOString().split('T')[0]).trim(),
+          additionalNotes: r.additionalNotes ? String(r.additionalNotes).trim() : undefined,
+          createdBy: r.createdBy || 'admin',
+          createdAt: r.createdAt || new Date().toISOString(),
+        });
+      }
+    }
+    const allRecords = await db.getProjectPaymentRecords();
+    res.json({ success: true, records: allRecords });
+  } catch (err: any) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // PUT /api/project-payment-records/:id - Update an existing project payment record
 apiRouter.put('/project-payment-records/:id', async (req: Request, res: Response) => {
   try {
@@ -1314,6 +1483,240 @@ apiRouter.delete('/project-payment-records/:id', async (req: Request, res: Respo
     res.json({ success: true, message: 'Project payment record deleted successfully.' });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// =================== CONTRIBUTOR EARNINGS & BULK EARNING CREDIT API ===================
+
+// GET /api/earnings - Return earnings (all for admin, own records for contributor)
+apiRouter.get('/earnings', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const authUser = (req as any).authUser as StoredUser;
+    if (authUser.role === 'admin') {
+      const userId = typeof req.query.userId === 'string' ? req.query.userId : undefined;
+      const userEmail = typeof req.query.userEmail === 'string' ? req.query.userEmail : undefined;
+      const earnings = await db.getEarnings(userId, userEmail);
+      return res.json({ success: true, earnings });
+    }
+    const ownEarnings = await db.getEarnings(authUser.id, authUser.email);
+    return res.json({ success: true, earnings: ownEarnings });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/earnings - Credit a single contributor earning (Admin only)
+apiRouter.post('/earnings', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const authUser = (req as any).authUser as StoredUser;
+    const { userId, userEmail, userName, projectId, projectName, amount, status, notes, id } = req.body || {};
+
+    const numAmount = Number(amount);
+    if (!Number.isFinite(numAmount) || numAmount <= 0) {
+      return res.status(400).json({ success: false, message: 'Earning amount must be greater than $0.00.' });
+    }
+
+    const matchedUser =
+      (userId ? await db.getUserById(String(userId)) : undefined) ||
+      (userEmail ? await db.getUserByEmail(String(userEmail)) : undefined);
+
+    const resolvedUserId = matchedUser?.id || (userId ? String(userId).trim() : '');
+    const resolvedUserEmail = matchedUser?.email || (userEmail ? String(userEmail).trim().toLowerCase() : '');
+    if (!resolvedUserId && !resolvedUserEmail) {
+      return res.status(400).json({ success: false, message: 'Valid contributor user is required.' });
+    }
+
+    const resolvedName =
+      matchedUser
+        ? matchedUser.displayName || `${matchedUser.firstName} ${matchedUser.lastName}`.trim() || matchedUser.email
+        : String(userName || resolvedUserEmail || 'Contributor');
+
+    const earning = await db.createEarning({
+      id: id ? String(id) : undefined,
+      userId: resolvedUserId,
+      userName: resolvedName,
+      userEmail: resolvedUserEmail,
+      projectId: String(projectId || 'proj-custom'),
+      projectName: String(projectName || 'Project Milestone').trim(),
+      amount: Math.round(numAmount * 100) / 100,
+      currency: 'USD',
+      status: status === 'Paid' || status === 'Processing' ? status : 'Available',
+      creditedBy: authUser.email,
+      source: 'admin_manual_credit',
+      notes: notes ? String(notes).trim() : 'Admin-issued earning credit',
+    });
+
+    return res.json({ success: true, earning });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// PATCH /api/earnings/:id/status - Update earning status (Admin only)
+apiRouter.patch('/earnings/:id/status', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body || {};
+    if (!status || !['Available', 'Paid', 'Processing'].includes(status)) {
+      return res.status(400).json({ success: false, message: 'Invalid earning status.' });
+    }
+    const updated = await db.updateEarningStatus(id, status);
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'Earning record not found.' });
+    }
+    return res.json({ success: true, earning: updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/earnings/bulk-credit/preview - Dry-run preview of bulk credit batch (Admin only)
+apiRouter.post('/earnings/bulk-credit/preview', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const { rawEmails, emails, projectName, amountPerUser } = req.body || {};
+    const tokens = parseEmailTokens(emails ?? rawEmails);
+    const cleanProjectName = String(projectName || '').trim();
+    const numericAmount = Math.round((Number(amountPerUser) || 0) * 100) / 100;
+
+    if (!cleanProjectName) {
+      return res.status(400).json({ success: false, message: 'Project name is required.' });
+    }
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({ success: false, message: 'Earning amount must be greater than $0.00.' });
+    }
+    if (tokens.length === 0) {
+      return res.status(400).json({ success: false, message: 'Please enter at least one email address.' });
+    }
+
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const seenEmails = new Set<string>();
+    const validUsers: { email: string; userId: string; userName: string }[] = [];
+    const invalidOrUnregistered: { email: string; reason: string }[] = [];
+
+    for (const raw of tokens) {
+      const cleanEmail = raw.trim().toLowerCase();
+      if (!emailRegex.test(cleanEmail)) {
+        invalidOrUnregistered.push({ email: raw, reason: 'Invalid email format' });
+        continue;
+      }
+      if (seenEmails.has(cleanEmail)) {
+        invalidOrUnregistered.push({
+          email: cleanEmail,
+          reason: 'Duplicate email in batch (will be skipped)',
+        });
+        continue;
+      }
+      seenEmails.add(cleanEmail);
+
+      const user = await db.getUserByEmail(cleanEmail);
+      if (!user) {
+        invalidOrUnregistered.push({
+          email: cleanEmail,
+          reason: 'Unregistered email address (no matching user account)',
+        });
+        continue;
+      }
+      if (user.role === 'admin') {
+        invalidOrUnregistered.push({
+          email: cleanEmail,
+          reason: 'Administrator account cannot receive contributor earning credits',
+        });
+        continue;
+      }
+
+      validUsers.push({
+        email: user.email,
+        userId: user.id,
+        userName:
+          user.displayName || `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.email,
+      });
+    }
+
+    const totalAmountToCredit = Math.round(validUsers.length * numericAmount * 100) / 100;
+
+    return res.json({
+      success: true,
+      preview: {
+        totalEntered: tokens.length,
+        validCount: validUsers.length,
+        invalidOrUnregisteredCount: invalidOrUnregistered.length,
+        projectName: cleanProjectName,
+        amountPerUser: numericAmount,
+        totalAmountToCredit,
+        validUsers,
+        invalidOrUnregistered,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/earnings/bulk-credit - Execute atomic idempotent bulk earning credits (Admin only)
+apiRouter.post('/earnings/bulk-credit', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const authUser = (req as any).authUser as StoredUser;
+    const { batchId, emails, rawEmails, projectName, amountPerUser } = req.body || {};
+
+    const cleanBatchId = String(batchId || '').trim();
+    const cleanProjectName = String(projectName || '').trim();
+    const numericAmount = Math.round(Number(amountPerUser) * 100) / 100;
+    const parsedEmails = parseEmailTokens(emails ?? rawEmails);
+
+    if (!cleanBatchId || cleanBatchId.length < 6) {
+      return res.status(400).json({ success: false, message: 'Valid batch identifier is required.' });
+    }
+    if (!cleanProjectName) {
+      return res.status(400).json({ success: false, message: 'Project name is required.' });
+    }
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0 || numericAmount > 1000000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Earning amount must be a valid positive USD amount (between $0.01 and $1,000,000).',
+      });
+    }
+    if (parsedEmails.length === 0) {
+      return res.status(400).json({ success: false, message: 'At least one email address is required.' });
+    }
+
+    const { batch, duplicatePrevented } = await db.processBulkEarningCredit({
+      batchId: cleanBatchId,
+      emails: parsedEmails,
+      projectName: cleanProjectName,
+      amountPerUser: numericAmount,
+      creditedBy: authUser.email,
+    });
+
+    const message = duplicatePrevented
+      ? 'This credit batch was already processed. Duplicate credits were safely prevented.'
+      : batch.succeeded.length > 0
+      ? `Credited $${batch.amountPerUser.toFixed(2)} to ${batch.succeeded.length} contributor${batch.succeeded.length === 1 ? '' : 's'} ($${batch.totalCreditedAmount.toFixed(2)} total).`
+      : 'No valid registered contributor accounts were credited.';
+
+    return res.json({
+      success: true,
+      batchId: batch.batchId,
+      projectName: batch.projectName,
+      amountPerUser: batch.amountPerUser,
+      totalCreditedAmount: batch.totalCreditedAmount,
+      duplicatePrevented,
+      message,
+      succeeded: batch.succeeded,
+      failed: batch.failed,
+      createdAt: batch.createdAt,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// GET /api/earnings/bulk-batches - List historical bulk earning credit batches (Admin only)
+apiRouter.get('/earnings/bulk-batches', requireAdmin, async (_req: Request, res: Response) => {
+  try {
+    const batches = await db.getBulkCreditBatches();
+    return res.json({ success: true, batches });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
   }
 });
 

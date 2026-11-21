@@ -19,6 +19,7 @@ import {
   Wrench,
   Zap,
   BookOpen,
+  DollarSign,
 } from 'lucide-react';
 
 interface AdminDashboardHomeProps {
@@ -359,6 +360,14 @@ export const AdminDashboardHome: React.FC<AdminDashboardHomeProps> = ({
           >
             <Wallet className="w-3.5 h-3.5" />
             Review Withdrawals ({pendingWithdrawalCount})
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('bulk-earning-credit')}
+            className="px-3.5 py-2 text-xs font-semibold bg-purple-600 hover:bg-purple-700 rounded-lg transition-colors flex items-center gap-1.5"
+          >
+            <DollarSign className="w-3.5 h-3.5" />
+            Bulk Earning Credit
           </button>
           <button
             type="button"

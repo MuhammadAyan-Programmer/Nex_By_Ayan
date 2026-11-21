@@ -148,6 +148,45 @@ export interface StoredProjectPaymentRecord {
   createdBy?: string;
 }
 
+export interface StoredEarning {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  projectId: string;
+  projectName: string;
+  amount: number;
+  currency: string;
+  status: 'Available' | 'Paid' | 'Processing';
+  paymentDate: string;
+  createdAt: string;
+  creditedBy?: string;
+  source?: 'admin_bulk_credit' | 'admin_manual_credit' | 'milestone';
+  batchId?: string;
+  notes?: string;
+}
+
+export interface StoredBulkCreditBatchItem {
+  email: string;
+  userId?: string;
+  userName?: string;
+  amount?: number;
+  earning?: StoredEarning;
+  status: 'success' | 'failed';
+  reason?: string;
+}
+
+export interface StoredBulkCreditBatch {
+  batchId: string;
+  projectName: string;
+  amountPerUser: number;
+  totalCreditedAmount: number;
+  creditedBy: string;
+  createdAt: string;
+  succeeded: StoredBulkCreditBatchItem[];
+  failed: StoredBulkCreditBatchItem[];
+}
+
 // Password hashing utility using built-in Node crypto (scrypt)
 export function hashPassword(password: string): string {
   if (!password) return '';
@@ -287,6 +326,9 @@ class DatabaseService {
   private quickTasksCache: StoredQuickTask[] = [];
   private quickTaskSubmissionsCache: StoredQuickTaskSubmission[] = [];
   private projectPaymentRecordsCache: StoredProjectPaymentRecord[] = [];
+  private earningsCache: StoredEarning[] = [];
+  private bulkCreditBatchesCache: StoredBulkCreditBatch[] = [];
+  private earningsMutex: Promise<void> = Promise.resolve();
 
   constructor() {
     const rawUsers = loadJsonFile<StoredUser[]>('users.json', []);
@@ -304,28 +346,21 @@ class DatabaseService {
     this.applicationsCache = loadJsonFile<StoredApplication[]>('applications.json', []);
     this.updatesCache = loadJsonFile<StoredProjectUpdate[]>('updates.json', []);
 
-    const defaultQuickTask: StoredQuickTask = {
-      id: 'task-quick-001',
-      title: 'Share Nexora Workforce on LinkedIn',
-      description: 'Create a short public post on LinkedIn introducing Nexora Workforce and submit your post link.',
-      instructions: '1. Log into your LinkedIn account.\n2. Write a short, professional post introducing Nexora Workforce to your network (mentioning our platform at https://nexora.work).\n3. Publish the post with visibility set to Public.\n4. Copy the URL of your published post and paste it into the submission link field below.',
-      submissionRequirements: 'Provide the direct URL of your public LinkedIn post. Optionally include any additional notes in the text field.',
-      referenceLink: 'https://www.linkedin.com',
-      reward: '$5.00',
-      status: 'active',
-      createdAt: '2026-09-20T10:00:00.000Z',
-    };
     const quickTasksFileExists = fs.existsSync(path.join(DATA_DIR, 'quick_tasks.json'));
     if (quickTasksFileExists) {
       this.quickTasksCache = loadJsonFile<StoredQuickTask[]>('quick_tasks.json', []);
     } else {
-      this.quickTasksCache = [defaultQuickTask];
+      this.quickTasksCache = [];
       writeJsonFile('quick_tasks.json', this.quickTasksCache);
     }
     this.quickTaskSubmissionsCache = loadJsonFile<StoredQuickTaskSubmission[]>('quick_task_submissions.json', []);
 
     // Load manual Project Payment Records (admin notebook)
     this.projectPaymentRecordsCache = loadJsonFile<StoredProjectPaymentRecord[]>('project_payment_records.json', []);
+
+    // Load Contributor Earnings & Bulk Credit Batch audit logs
+    this.earningsCache = loadJsonFile<StoredEarning[]>('earnings.json', []);
+    this.bulkCreditBatchesCache = loadJsonFile<StoredBulkCreditBatch[]>('bulk_credit_batches.json', []);
 
     // Immediately guarantee single Admin account exists in memory with hashed password
     this.ensureSingleAdminAccount();
@@ -536,6 +571,35 @@ class DatabaseService {
         type TEXT,
         created_at TEXT,
         read_by_user_ids JSONB
+      );
+
+      CREATE TABLE IF NOT EXISTS earnings (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        user_name TEXT NOT NULL,
+        user_email TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        project_name TEXT NOT NULL,
+        amount NUMERIC NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'USD',
+        status TEXT NOT NULL DEFAULT 'Available',
+        payment_date TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        credited_by TEXT,
+        source TEXT,
+        batch_id TEXT,
+        notes TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS bulk_credit_batches (
+        batch_id TEXT PRIMARY KEY,
+        project_name TEXT NOT NULL,
+        amount_per_user NUMERIC NOT NULL,
+        total_credited_amount NUMERIC NOT NULL,
+        credited_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        succeeded JSONB NOT NULL,
+        failed JSONB NOT NULL
       );
     `);
 
@@ -778,6 +842,53 @@ class DatabaseService {
         paymentMethodId: r.payment_method_id,
       }));
 
+      const earningsRes = await this.pool.query('SELECT * FROM earnings ORDER BY created_at DESC');
+      if (earningsRes.rows.length > 0) {
+        const sqlEarnings: StoredEarning[] = earningsRes.rows.map((r) => ({
+          id: r.id,
+          userId: r.user_id,
+          userName: r.user_name,
+          userEmail: r.user_email,
+          projectId: r.project_id,
+          projectName: r.project_name,
+          amount: parseFloat(r.amount),
+          currency: r.currency || 'USD',
+          status: r.status || 'Available',
+          paymentDate: r.payment_date,
+          createdAt: r.created_at,
+          creditedBy: r.credited_by || undefined,
+          source: r.source || undefined,
+          batchId: r.batch_id || undefined,
+          notes: r.notes || undefined,
+        }));
+        const earnMap = new Map<string, StoredEarning>();
+        for (const e of this.earningsCache) earnMap.set(e.id, e);
+        for (const e of sqlEarnings) earnMap.set(e.id, e);
+        this.earningsCache = Array.from(earnMap.values()).sort((a, b) =>
+          (b.createdAt || b.paymentDate || '').localeCompare(a.createdAt || a.paymentDate || '')
+        );
+      }
+
+      const batchesRes = await this.pool.query('SELECT * FROM bulk_credit_batches ORDER BY created_at DESC');
+      if (batchesRes.rows.length > 0) {
+        const sqlBatches: StoredBulkCreditBatch[] = batchesRes.rows.map((r) => ({
+          batchId: r.batch_id,
+          projectName: r.project_name,
+          amountPerUser: parseFloat(r.amount_per_user),
+          totalCreditedAmount: parseFloat(r.total_credited_amount),
+          creditedBy: r.credited_by,
+          createdAt: r.created_at,
+          succeeded: typeof r.succeeded === 'string' ? JSON.parse(r.succeeded) : r.succeeded || [],
+          failed: typeof r.failed === 'string' ? JSON.parse(r.failed) : r.failed || [],
+        }));
+        const batchMap = new Map<string, StoredBulkCreditBatch>();
+        for (const b of this.bulkCreditBatchesCache) batchMap.set(b.batchId, b);
+        for (const b of sqlBatches) batchMap.set(b.batchId, b);
+        this.bulkCreditBatchesCache = Array.from(batchMap.values()).sort((a, b) =>
+          (b.createdAt || '').localeCompare(a.createdAt || '')
+        );
+      }
+
       // Maintain single admin account in memory state
       this.ensureSingleAdminAccount();
     } catch (err) {
@@ -793,6 +904,8 @@ class DatabaseService {
     writeJsonFile('quick_tasks.json', this.quickTasksCache);
     writeJsonFile('quick_task_submissions.json', this.quickTaskSubmissionsCache);
     writeJsonFile('project_payment_records.json', this.projectPaymentRecordsCache);
+    writeJsonFile('earnings.json', this.earningsCache);
+    writeJsonFile('bulk_credit_batches.json', this.bulkCreditBatchesCache);
   }
 
   private recalculateProjectCapacities(): void {
@@ -1553,10 +1666,22 @@ class DatabaseService {
   }
 
   public async deleteQuickTask(id: string): Promise<boolean> {
-    const prevLen = this.quickTasksCache.length;
+    const prevTaskLen = this.quickTasksCache.length;
+    const prevSubLen = this.quickTaskSubmissionsCache.length;
     this.quickTasksCache = this.quickTasksCache.filter((t) => t.id !== id);
+    // Cascade-delete all submissions associated with this quick task
+    this.quickTaskSubmissionsCache = this.quickTaskSubmissionsCache.filter((s) => s.taskId !== id);
     this.saveAll();
-    return this.quickTasksCache.length < prevLen;
+    return this.quickTasksCache.length < prevTaskLen || this.quickTaskSubmissionsCache.length < prevSubLen;
+  }
+
+  public async clearAllQuickTasksAndSubmissions(): Promise<{ deletedTasks: number; deletedSubmissions: number }> {
+    const deletedTasks = this.quickTasksCache.length;
+    const deletedSubmissions = this.quickTaskSubmissionsCache.length;
+    this.quickTasksCache = [];
+    this.quickTaskSubmissionsCache = [];
+    this.saveAll();
+    return { deletedTasks, deletedSubmissions };
   }
 
   // =================== QUICK TASK SUBMISSIONS API ===================
@@ -1673,6 +1798,364 @@ class DatabaseService {
     return this.projectPaymentRecordsCache.length < prevLen;
   }
 
+  // =================== CONTRIBUTOR EARNINGS & BULK CREDIT API ===================
+
+  private runWithEarningsLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.earningsMutex.then(fn, fn);
+    this.earningsMutex = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  public async getEarnings(userId?: string, userEmail?: string): Promise<StoredEarning[]> {
+    if (this.isPostgres && this.pool) {
+      await this.refreshFromSql();
+    }
+    let list = [...this.earningsCache];
+    if (userId || userEmail) {
+      const normEmail = userEmail ? userEmail.trim().toLowerCase() : '';
+      list = list.filter(
+        (e) =>
+          (userId && e.userId === userId) ||
+          (normEmail && e.userEmail && e.userEmail.trim().toLowerCase() === normEmail)
+      );
+    }
+    return list.sort((a, b) =>
+      (b.createdAt || b.paymentDate || '').localeCompare(a.createdAt || a.paymentDate || '')
+    );
+  }
+
+  public async createEarning(
+    data: Omit<StoredEarning, 'id' | 'createdAt' | 'paymentDate'> & {
+      id?: string;
+      createdAt?: string;
+      paymentDate?: string;
+    }
+  ): Promise<StoredEarning> {
+    return this.runWithEarningsLock(async () => {
+      const nowIso = data.createdAt || new Date().toISOString();
+      const earning: StoredEarning = {
+        ...data,
+        id: data.id || `earn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        currency: data.currency || 'USD',
+        status: data.status || 'Available',
+        paymentDate: data.paymentDate || nowIso.split('T')[0],
+        createdAt: nowIso,
+      };
+
+      if (this.isPostgres && this.pool) {
+        const client = await this.pool.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query(
+            `INSERT INTO earnings (
+              id, user_id, user_name, user_email, project_id, project_name,
+              amount, currency, status, payment_date, created_at, credited_by, source, batch_id, notes
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            ON CONFLICT (id) DO NOTHING`,
+            [
+              earning.id,
+              earning.userId,
+              earning.userName,
+              earning.userEmail,
+              earning.projectId,
+              earning.projectName,
+              earning.amount,
+              earning.currency,
+              earning.status,
+              earning.paymentDate,
+              earning.createdAt,
+              earning.creditedBy || null,
+              earning.source || null,
+              earning.batchId || null,
+              earning.notes || null,
+            ]
+          );
+          await client.query('COMMIT');
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        } finally {
+          client.release();
+        }
+      }
+
+      if (!this.earningsCache.some((e) => e.id === earning.id)) {
+        this.earningsCache.unshift(earning);
+        this.saveAll();
+      }
+      return earning;
+    });
+  }
+
+  public async updateEarningStatus(
+    id: string,
+    status: 'Available' | 'Paid' | 'Processing'
+  ): Promise<StoredEarning | undefined> {
+    return this.runWithEarningsLock(async () => {
+      const idx = this.earningsCache.findIndex((e) => e.id === id);
+      if (idx === -1) return undefined;
+
+      if (this.isPostgres && this.pool) {
+        await this.pool.query('UPDATE earnings SET status = $1 WHERE id = $2', [status, id]);
+      }
+
+      this.earningsCache[idx] = { ...this.earningsCache[idx], status };
+      this.saveAll();
+      return this.earningsCache[idx];
+    });
+  }
+
+  public async getBulkCreditBatches(): Promise<StoredBulkCreditBatch[]> {
+    if (this.isPostgres && this.pool) {
+      await this.refreshFromSql();
+    }
+    return [...this.bulkCreditBatchesCache].sort((a, b) =>
+      (b.createdAt || '').localeCompare(a.createdAt || '')
+    );
+  }
+
+  public async processBulkEarningCredit(params: {
+    batchId: string;
+    emails: string[];
+    projectName: string;
+    amountPerUser: number;
+    creditedBy: string;
+  }): Promise<{
+    batch: StoredBulkCreditBatch;
+    duplicatePrevented: boolean;
+  }> {
+    return this.runWithEarningsLock(async () => {
+      const cleanBatchId = String(params.batchId || '').trim();
+      const cleanProjectName = String(params.projectName || '').trim();
+      const amountRounded = Math.round(Number(params.amountPerUser) * 100) / 100;
+      const creditedBy = String(params.creditedBy || CANONICAL_ADMIN_EMAIL).trim();
+
+      // 1. Idempotency Check: if this batchId was already processed, return stored result without re-crediting
+      const existingBatch = this.bulkCreditBatchesCache.find((b) => b.batchId === cleanBatchId);
+      if (existingBatch) {
+        return { batch: existingBatch, duplicatePrevented: true };
+      }
+
+      if (this.isPostgres && this.pool) {
+        const res = await this.pool.query('SELECT * FROM bulk_credit_batches WHERE batch_id = $1', [cleanBatchId]);
+        if (res.rows.length > 0) {
+          const r = res.rows[0];
+          const loadedBatch: StoredBulkCreditBatch = {
+            batchId: r.batch_id,
+            projectName: r.project_name,
+            amountPerUser: parseFloat(r.amount_per_user),
+            totalCreditedAmount: parseFloat(r.total_credited_amount),
+            creditedBy: r.credited_by,
+            createdAt: r.created_at,
+            succeeded: typeof r.succeeded === 'string' ? JSON.parse(r.succeeded) : r.succeeded || [],
+            failed: typeof r.failed === 'string' ? JSON.parse(r.failed) : r.failed || [],
+          };
+          this.bulkCreditBatchesCache.unshift(loadedBatch);
+          return { batch: loadedBatch, duplicatePrevented: true };
+        }
+      }
+
+      // 2. Match project if it exists by name, else create deterministic custom projectId
+      const matchedProject = this.projectsCache.find(
+        (p) => p.name.trim().toLowerCase() === cleanProjectName.toLowerCase()
+      );
+      const slug = cleanProjectName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 32);
+      const resolvedProjectId = matchedProject ? matchedProject.id : `proj-${slug || 'custom'}`;
+
+      const nowIso = new Date().toISOString();
+      const paymentDate = nowIso.split('T')[0];
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+      const seenEmails = new Set<string>();
+      const succeeded: StoredBulkCreditBatchItem[] = [];
+      const failed: StoredBulkCreditBatchItem[] = [];
+      const newEarnings: StoredEarning[] = [];
+
+      // Safe batch slug for deterministic earning document IDs
+      const safeBatchSlug = cleanBatchId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+
+      for (const rawEmail of params.emails) {
+        const cleanEmail = String(rawEmail || '').trim().toLowerCase();
+        if (!cleanEmail) continue;
+
+        if (!emailRegex.test(cleanEmail)) {
+          failed.push({
+            email: String(rawEmail).trim(),
+            status: 'failed',
+            reason: 'Invalid email address format',
+          });
+          continue;
+        }
+
+        if (seenEmails.has(cleanEmail)) {
+          failed.push({
+            email: cleanEmail,
+            status: 'failed',
+            reason: 'Duplicate email in batch (skipped to prevent double credit)',
+          });
+          continue;
+        }
+        seenEmails.add(cleanEmail);
+
+        const matchedUser = await this.getUserByEmail(cleanEmail);
+        if (!matchedUser) {
+          failed.push({
+            email: cleanEmail,
+            status: 'failed',
+            reason: 'Unregistered email address (no matching user account)',
+          });
+          continue;
+        }
+
+        if (matchedUser.role === 'admin') {
+          failed.push({
+            email: cleanEmail,
+            status: 'failed',
+            reason: 'Administrator accounts cannot receive contributor earning credits',
+          });
+          continue;
+        }
+
+        const emailHash = crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 10);
+        const earningId = `earn-${safeBatchSlug}-${emailHash}`;
+
+        const userFullName =
+          matchedUser.displayName ||
+          `${matchedUser.firstName || ''} ${matchedUser.lastName || ''}`.trim() ||
+          matchedUser.email;
+
+        const earning: StoredEarning = {
+          id: earningId,
+          userId: matchedUser.id,
+          userName: userFullName,
+          userEmail: matchedUser.email,
+          projectId: resolvedProjectId,
+          projectName: cleanProjectName,
+          amount: amountRounded,
+          currency: 'USD',
+          status: 'Available',
+          paymentDate,
+          createdAt: nowIso,
+          creditedBy,
+          source: 'admin_bulk_credit',
+          batchId: cleanBatchId,
+          notes: `Admin-issued earning credit (${cleanProjectName})`,
+        };
+
+        // Atomic per-user database transaction
+        try {
+          if (this.isPostgres && this.pool) {
+            const client = await this.pool.connect();
+            try {
+              await client.query('BEGIN');
+              await client.query(
+                `INSERT INTO earnings (
+                  id, user_id, user_name, user_email, project_id, project_name,
+                  amount, currency, status, payment_date, created_at, credited_by, source, batch_id, notes
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                ON CONFLICT (id) DO NOTHING`,
+                [
+                  earning.id,
+                  earning.userId,
+                  earning.userName,
+                  earning.userEmail,
+                  earning.projectId,
+                  earning.projectName,
+                  earning.amount,
+                  earning.currency,
+                  earning.status,
+                  earning.paymentDate,
+                  earning.createdAt,
+                  earning.creditedBy,
+                  earning.source,
+                  earning.batchId,
+                  earning.notes,
+                ]
+              );
+              await client.query('COMMIT');
+            } catch (txErr) {
+              await client.query('ROLLBACK');
+              throw txErr;
+            } finally {
+              client.release();
+            }
+          }
+
+          if (!this.earningsCache.some((e) => e.id === earning.id)) {
+            newEarnings.push(earning);
+            this.earningsCache.unshift(earning);
+          }
+
+          succeeded.push({
+            email: matchedUser.email,
+            userId: matchedUser.id,
+            userName: userFullName,
+            amount: amountRounded,
+            earning,
+            status: 'success',
+          });
+        } catch (userErr: any) {
+          failed.push({
+            email: matchedUser.email,
+            userId: matchedUser.id,
+            userName: userFullName,
+            status: 'failed',
+            reason: userErr?.message || 'Atomic transaction failed for user',
+          });
+        }
+      }
+
+      const totalCreditedAmount = Math.round(succeeded.length * amountRounded * 100) / 100;
+
+      const batchRecord: StoredBulkCreditBatch = {
+        batchId: cleanBatchId,
+        projectName: cleanProjectName,
+        amountPerUser: amountRounded,
+        totalCreditedAmount,
+        creditedBy,
+        createdAt: nowIso,
+        succeeded,
+        failed,
+      };
+
+      if (this.isPostgres && this.pool) {
+        try {
+          await this.pool.query(
+            `INSERT INTO bulk_credit_batches (
+              batch_id, project_name, amount_per_user, total_credited_amount,
+              credited_by, created_at, succeeded, failed
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (batch_id) DO NOTHING`,
+            [
+              batchRecord.batchId,
+              batchRecord.projectName,
+              batchRecord.amountPerUser,
+              batchRecord.totalCreditedAmount,
+              batchRecord.creditedBy,
+              batchRecord.createdAt,
+              JSON.stringify(batchRecord.succeeded),
+              JSON.stringify(batchRecord.failed),
+            ]
+          );
+        } catch (batchErr) {
+          console.error('[DB] Failed to persist bulk credit batch record to SQL:', batchErr);
+        }
+      }
+
+      this.bulkCreditBatchesCache.unshift(batchRecord);
+      this.saveAll();
+
+      return { batch: batchRecord, duplicatePrevented: false };
+    });
+  }
+
   // =================== STATISTICS (Zero Mock Data) ===================
 
   public async getStats() {
@@ -1688,6 +2171,7 @@ class DatabaseService {
     const approvedApplications = this.applicationsCache.filter((a) => a.status === 'Approved').length;
     const rejectedApplications = this.applicationsCache.filter((a) => a.status === 'Rejected').length;
     const openProjects = this.projectsCache.filter((p) => p.status === 'Open').length;
+    const totalEarningsCredited = this.earningsCache.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
     return {
       totalUsers,
@@ -1699,7 +2183,7 @@ class DatabaseService {
       openProjects,
       activeProjects: openProjects,
       approvedContributors: approvedApplications,
-      totalPayoutsDistributed: 0,
+      totalPayoutsDistributed: totalEarningsCredited,
       activePipelines: openProjects,
       storageEngine: this.getStorageType(),
     };

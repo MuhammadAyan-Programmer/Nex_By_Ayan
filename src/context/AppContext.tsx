@@ -17,6 +17,7 @@ import {
   QuickTaskSubmission,
   QuickTaskSubmissionStatus,
   ProjectPaymentRecord,
+  BulkCreditBatchResponse,
 } from '../types';
 import {
   INITIAL_PROJECTS,
@@ -42,6 +43,10 @@ import {
   fetchQuickTasksFromFirestore,
   subscribeToQuickTasksFirestore,
   saveQuickTaskSubmissionToFirestore,
+  deleteQuickTaskSubmissionFromFirestore,
+  deleteQuickTaskSubmissionsForTaskFromFirestore,
+  clearAllQuickTasksAndSubmissionsFromFirestore,
+  ensureQuickTasksResetOnceInFirestore,
   fetchQuickTaskSubmissionsFromFirestore,
   subscribeToQuickTaskSubmissionsFirestore,
   saveMaintenanceToFirestore,
@@ -51,6 +56,10 @@ import {
   deleteProjectPaymentRecordFromFirestore,
   fetchProjectPaymentRecordsFromFirestore,
   subscribeToProjectPaymentRecordsFirestore,
+  saveEarningToFirestore,
+  saveBulkEarningsAtomicallyToFirestore,
+  fetchEarningsFromFirestore,
+  subscribeToEarningsFirestore,
   isQuotaExhausted,
   auth,
   firebaseSignUpAndSendVerification,
@@ -162,8 +171,27 @@ interface AppContextType {
   setPrimaryPaymentMethod: (id: string) => void;
 
   earnings: ContributorEarning[];
-  addEarning: (data: Omit<ContributorEarning, 'id'>) => void;
+  addEarning: (
+    data: Omit<ContributorEarning, 'id' | 'userName' | 'userEmail' | 'projectName' | 'paymentDate'> & {
+      userName?: string;
+      userEmail?: string;
+      projectName?: string;
+      paymentDate?: string;
+    }
+  ) => void;
   updateEarningStatus: (id: string, status: 'Available' | 'Paid' | 'Processing') => void;
+
+  // Bulk Earning Credit (Admin only)
+  hasAdminSessionToken: boolean;
+  verifyAdminSession: (password: string) => Promise<{ success: boolean; message?: string }>;
+  executeBulkEarningCredit: (params: {
+    batchId: string;
+    emails: string[];
+    projectName: string;
+    amountPerUser: number;
+    adminPassword?: string;
+  }) => Promise<BulkCreditBatchResponse>;
+  fetchBulkCreditBatches: () => Promise<BulkCreditBatchResponse[]>;
 
   withdrawals: WithdrawalRequest[];
   requestWithdrawal: (amount: number, paymentMethodId: string) => { success: boolean; message: string };
@@ -184,6 +212,7 @@ interface AppContextType {
   createQuickTask: (data: Omit<QuickTask, 'id' | 'createdAt'>) => Promise<QuickTask>;
   updateQuickTask: (id: string, data: Partial<QuickTask>) => Promise<QuickTask | null>;
   deleteQuickTask: (id: string) => Promise<boolean>;
+  clearAllQuickTasks: () => Promise<{ success: boolean; deletedTasks: number; deletedSubmissions: number }>;
 
   // Quick Task Submissions
   quickTaskSubmissions: QuickTaskSubmission[];
@@ -198,6 +227,7 @@ interface AppContextType {
     status: QuickTaskSubmissionStatus,
     adminFeedback?: string
   ) => Promise<{ success: boolean; message: string }>;
+  deleteQuickTaskSubmission: (id: string) => Promise<boolean>;
 
   // Project Payment Records (Admin Notebook)
   projectPaymentRecords: ProjectPaymentRecord[];
@@ -256,6 +286,19 @@ try {
   }
 } catch (e) {
   console.warn('Storage reset check failed:', e);
+}
+
+// One-time cleanup of cached quick tasks & submissions from prior builds (preserves all other platform data)
+const QUICK_TASKS_PURGE_V1 = 'nexora_quick_tasks_purged_2026_v1';
+try {
+  if (typeof window !== 'undefined' && localStorage.getItem(QUICK_TASKS_PURGE_V1) !== '1') {
+    localStorage.removeItem('nexora_quickTasks');
+    localStorage.removeItem('nexora_quickTaskSubmissions');
+    localStorage.removeItem('nexora_deletedQuickTaskIds');
+    localStorage.setItem(QUICK_TASKS_PURGE_V1, '1');
+  }
+} catch (e) {
+  console.warn('Quick tasks cache reset check failed:', e);
 }
 
 function loadStorage<T>(key: string, fallback: T): T {
@@ -411,33 +454,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     loadStorage<NotificationItem[]>('notifications', INITIAL_NOTIFICATIONS)
   );
 
-  const DEFAULT_INITIAL_QUICK_TASK: QuickTask = {
-    id: 'task-quick-001',
-    title: 'Share Nexora Workforce on LinkedIn',
-    description: 'Create a short public post on LinkedIn introducing Nexora Workforce and submit your post link.',
-    instructions: '1. Log into your LinkedIn account.\n2. Write a short, professional post introducing Nexora Workforce to your network (mentioning our platform at https://nexora.work).\n3. Publish the post with visibility set to Public.\n4. Copy the URL of your published post and paste it into the submission link field below.',
-    submissionRequirements: 'Provide the direct URL of your public LinkedIn post. Optionally include any additional notes in the text field.',
-    referenceLink: 'https://www.linkedin.com',
-    reward: '$5.00',
-    status: 'active',
-    createdAt: '2026-09-20T10:00:00.000Z',
-  };
-
-  const [quickTasks, setQuickTasks] = useState<QuickTask[]>(() => {
-    try {
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem('nexora_deletedQuickTaskIds');
-      }
-      const stored = loadStorage<QuickTask[]>('quickTasks', []);
-      if (stored && Array.isArray(stored) && stored.length > 0) {
-        return stored;
-      }
-      saveStorage('quickTasks', [DEFAULT_INITIAL_QUICK_TASK]);
-      return [DEFAULT_INITIAL_QUICK_TASK];
-    } catch {
-      return [DEFAULT_INITIAL_QUICK_TASK];
-    }
-  });
+  const [quickTasks, setQuickTasks] = useState<QuickTask[]>(() =>
+    loadStorage<QuickTask[]>('quickTasks', [])
+  );
   const [quickTaskSubmissions, setQuickTaskSubmissions] = useState<QuickTaskSubmission[]>(() =>
     loadStorage<QuickTaskSubmission[]>('quickTaskSubmissions', [])
   );
@@ -517,6 +536,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Live Server & Firebase Synchronization State
   const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+  // Memory-only session Bearer token (never persisted in browser storage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date>(new Date());
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -527,17 +548,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setIsSyncing(true);
 
       // Phase 1: FAST, sub-50ms fetch from central backend Express server
-      const [projRes, appRes, userRes, qtaskRes, qsubRes, precRes] = await Promise.all([
+      const earningsFetch = authToken
+        ? fetch(`${API_BASE}/api/earnings`, {
+            headers: { Authorization: `Bearer ${authToken}` },
+          })
+            .then((r) => r.json())
+            .catch(() => null)
+        : Promise.resolve(null);
+
+      const [projRes, appRes, userRes, qtaskRes, qsubRes, precRes, earnRes] = await Promise.all([
         fetch(`${API_BASE}/api/projects`).then((r) => r.json()).catch(() => null),
         fetch(`${API_BASE}/api/applications`).then((r) => r.json()).catch(() => null),
         fetch(`${API_BASE}/api/users`).then((r) => r.json()).catch(() => null),
         fetch(`${API_BASE}/api/quick-tasks`).then((r) => r.json()).catch(() => null),
         fetch(`${API_BASE}/api/quick-task-submissions`).then((r) => r.json()).catch(() => null),
         fetch(`${API_BASE}/api/project-payment-records`).then((r) => r.json()).catch(() => null),
+        earningsFetch,
       ]);
 
       setSyncError(null);
       setFirebaseConnected(!isQuotaExhausted());
+
+      if (earnRes?.success && Array.isArray(earnRes.earnings)) {
+        setEarnings((prev) => {
+          const map = new Map<string, ContributorEarning>();
+          for (const e of prev) map.set(e.id, e);
+          for (const e of earnRes.earnings) map.set(e.id, e);
+          const merged = Array.from(map.values()).sort((a, b) =>
+            (b.createdAt || b.paymentDate || '').localeCompare(a.createdAt || a.paymentDate || '')
+          );
+          saveStorage('earnings', merged);
+          return merged;
+        });
+      }
 
       const serverUserEmails = new Set<string>();
       const serverAppIds = new Set<string>();
@@ -547,8 +590,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setProjects(projRes.projects);
       }
 
-      // Apply Quick Tasks immediately
-      if (qtaskRes?.success && Array.isArray(qtaskRes.tasks) && qtaskRes.tasks.length > 0) {
+      // Apply Quick Tasks immediately (including empty array when all tasks are removed)
+      if (qtaskRes?.success && Array.isArray(qtaskRes.tasks)) {
         setQuickTasks(qtaskRes.tasks);
         saveStorage('quickTasks', qtaskRes.tasks);
       }
@@ -559,10 +602,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveStorage('quickTaskSubmissions', qsubRes.submissions);
       }
 
-      // Apply Project Payment Records immediately
+      // Apply Project Payment Records with bidirectional merge
       if (precRes?.success && Array.isArray(precRes.records)) {
-        setProjectPaymentRecords(precRes.records);
-        saveStorage('projectPaymentRecords', precRes.records);
+        const incomingMissingRecords: ProjectPaymentRecord[] = [];
+        setProjectPaymentRecords((prev) => {
+          const map = new Map<string, ProjectPaymentRecord>();
+          for (const r of prev) map.set(r.id, r);
+          for (const r of precRes.records) map.set(r.id, r);
+
+          const serverIds = new Set(precRes.records.map((r: ProjectPaymentRecord) => r.id));
+          for (const r of prev) {
+            if (!serverIds.has(r.id)) {
+              incomingMissingRecords.push(r);
+            }
+          }
+
+          const merged = Array.from(map.values()).sort((a, b) => {
+            const d = (b.paymentDate || '').localeCompare(a.paymentDate || '');
+            if (d !== 0) return d;
+            return (b.createdAt || '').localeCompare(a.createdAt || '');
+          });
+          saveStorage('projectPaymentRecords', merged);
+          return merged;
+        });
+
+        if (incomingMissingRecords.length > 0) {
+          fetch(`${API_BASE}/api/project-payment-records/sync`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ records: incomingMissingRecords }),
+          }).catch(() => {});
+        }
       }
 
       // Apply Applications immediately
@@ -637,13 +707,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!isQuotaExhausted()) {
         (async () => {
           try {
-            const [fbUsers, fbApps, fbProjects, fbQuickTasks, fbQuickSubs] = await Promise.all([
+            const [fbUsers, fbApps, fbProjects, fbQuickTasks, fbQuickSubs, fbPaymentRecords, fbEarnings] = await Promise.all([
               fetchUsersFromFirestore().catch(() => [] as UserProfile[]),
               fetchApplicationsFromFirestore().catch(() => [] as ProjectApplication[]),
               fetchProjectsFromFirestore().catch(() => [] as Project[]),
               fetchQuickTasksFromFirestore().catch(() => [] as QuickTask[]),
               fetchQuickTaskSubmissionsFromFirestore().catch(() => [] as QuickTaskSubmission[]),
+              fetchProjectPaymentRecordsFromFirestore().catch(() => [] as ProjectPaymentRecord[]),
+              fetchEarningsFromFirestore().catch(() => [] as ContributorEarning[]),
             ]);
+
+            if (fbEarnings && fbEarnings.length > 0) {
+              setEarnings((prev) => {
+                const map = new Map<string, ContributorEarning>();
+                for (const e of prev) map.set(e.id, e);
+                for (const e of fbEarnings) map.set(e.id, e);
+                const merged = Array.from(map.values()).sort((a, b) =>
+                  (b.createdAt || b.paymentDate || '').localeCompare(a.createdAt || a.paymentDate || '')
+                );
+                saveStorage('earnings', merged);
+                return merged;
+              });
+            }
 
             if (fbProjects && fbProjects.length > 0) {
               setProjects(fbProjects);
@@ -667,6 +752,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 for (const s of fbQuickSubs) map.set(s.id, s);
                 const merged = Array.from(map.values());
                 saveStorage('quickTaskSubmissions', merged);
+                return merged;
+              });
+            }
+
+            if (fbPaymentRecords && fbPaymentRecords.length > 0) {
+              setProjectPaymentRecords((prev) => {
+                const map = new Map<string, ProjectPaymentRecord>();
+                for (const r of prev) map.set(r.id, r);
+                for (const r of fbPaymentRecords) map.set(r.id, r);
+                const merged = Array.from(map.values()).sort((a, b) => {
+                  const d = (b.paymentDate || '').localeCompare(a.paymentDate || '');
+                  if (d !== 0) return d;
+                  return (b.createdAt || '').localeCompare(a.createdAt || '');
+                });
+                saveStorage('projectPaymentRecords', merged);
                 return merged;
               });
             }
@@ -735,12 +835,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } finally {
       setIsSyncing(false);
     }
-  }, [API_BASE]);
+  }, [API_BASE, authToken]);
 
   // Fetch live projects, applications, and users, and setup Firestore real-time listeners
   useEffect(() => {
-    // Initial fetch from central database & Firebase
-    refreshLiveServerData();
+    // Run one-time distributed cleanup for pre-existing quick tasks & submissions in Firestore, then sync
+    ensureQuickTasksResetOnceInFirestore()
+      .then((didPurge) => {
+        if (didPurge) {
+          setQuickTasks([]);
+          setQuickTaskSubmissions([]);
+          saveStorage('quickTasks', []);
+          saveStorage('quickTaskSubmissions', []);
+          fetch(`${API_BASE}/api/quick-tasks`, { method: 'DELETE' }).catch(() => {});
+        }
+      })
+      .finally(() => {
+        // Initial fetch from central database & Firebase
+        refreshLiveServerData();
+      });
 
     // 1. Firebase Firestore Real-Time Listener for Users
     const unsubscribeUsers = subscribeToUsersFirestore(
@@ -792,15 +905,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // 3. Firebase Firestore Real-Time Listener for Quick Tasks
     const unsubscribeQuickTasks = subscribeToQuickTasksFirestore(
       (fbTasks) => {
-        if (fbTasks && Array.isArray(fbTasks) && fbTasks.length > 0) {
-          setQuickTasks((prev) => {
-            const map = new Map<string, QuickTask>();
-            for (const t of prev) map.set(t.id, t);
-            for (const t of fbTasks) map.set(t.id, t);
-            const merged = Array.from(map.values());
-            saveStorage('quickTasks', merged);
-            return merged;
-          });
+        if (Array.isArray(fbTasks)) {
+          setQuickTasks(fbTasks);
+          saveStorage('quickTasks', fbTasks);
         }
       },
       (err) => {
@@ -811,15 +918,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // 4. Firebase Firestore Real-Time Listener for Quick Task Submissions
     const unsubscribeQuickSubs = subscribeToQuickTaskSubmissionsFirestore(
       (fbSubs) => {
-        if (fbSubs && fbSubs.length > 0) {
-          setQuickTaskSubmissions((prev) => {
-            const map = new Map<string, QuickTaskSubmission>();
-            for (const s of prev) map.set(s.id, s);
-            for (const s of fbSubs) map.set(s.id, s);
-            const merged = Array.from(map.values());
-            saveStorage('quickTaskSubmissions', merged);
-            return merged;
-          });
+        if (Array.isArray(fbSubs)) {
+          setQuickTaskSubmissions(fbSubs);
+          saveStorage('quickTaskSubmissions', fbSubs);
         }
       },
       (err) => {
@@ -850,6 +951,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     );
 
+    // 6. Firebase Firestore Real-Time Listener for Contributor Earnings
+    const unsubscribeEarnings = subscribeToEarningsFirestore(
+      (fbEarnings) => {
+        if (fbEarnings && fbEarnings.length > 0) {
+          setEarnings((prev) => {
+            const map = new Map<string, ContributorEarning>();
+            for (const e of prev) map.set(e.id, e);
+            for (const e of fbEarnings) map.set(e.id, e);
+            const merged = Array.from(map.values()).sort((a, b) =>
+              (b.createdAt || b.paymentDate || '').localeCompare(a.createdAt || a.paymentDate || '')
+            );
+            saveStorage('earnings', merged);
+            return merged;
+          });
+        }
+      },
+      (err) => {
+        console.warn('Firestore earnings subscription notice:', err);
+      }
+    );
+
     // Periodic polling as secondary fallback (every 60s)
     const pollInterval = setInterval(() => {
       refreshLiveServerData();
@@ -866,6 +988,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubscribeQuickTasks();
       unsubscribeQuickSubs();
       unsubscribePaymentRecords();
+      unsubscribeEarnings();
       clearInterval(pollInterval);
       window.removeEventListener('focus', handleFocus);
     };
@@ -925,12 +1048,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveLocalPassword(normEmail, cleanPassword);
         setCurrentUserState(adminProfile);
 
-        // Keep server in sync in background
-        fetch(`${API_BASE}/api/auth/login`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: normEmail, password: cleanPassword }),
-        }).catch(() => {});
+        // Fetch signed Bearer session token from server
+        try {
+          const authRes = await fetch(`${API_BASE}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: normEmail, password: cleanPassword }),
+          });
+          if (authRes.ok) {
+            const authData = await authRes.json();
+            if (authData?.token) {
+              setAuthToken(authData.token);
+            }
+          }
+        } catch {}
 
         return { success: true };
       } else {
@@ -981,6 +1112,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
           }
           saveLocalPassword(normEmail, cleanPassword);
+          if (data.token) {
+            setAuthToken(data.token);
+          }
           setCurrentUserState(data.user);
           saveStorage('currentUser', data.user);
           setUsers((prev) => {
@@ -1561,6 +1695,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const logout = () => {
+    setAuthToken(null);
     setCurrentUserState(null);
   };
 
@@ -2165,29 +2300,236 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Earnings
-  const addEarning = (data: Omit<ContributorEarning, 'id'>) => {
+  const addEarning = (
+    data: Omit<ContributorEarning, 'id' | 'userName' | 'userEmail' | 'projectName' | 'paymentDate'> & {
+      userName?: string;
+      userEmail?: string;
+      projectName?: string;
+      paymentDate?: string;
+    }
+  ) => {
+    const matchedUser = users.find((u) => u.id === data.userId);
+    const matchedProject = projects.find((p) => p.id === data.projectId);
+    const nowIso = new Date().toISOString();
+    const resolvedProjectName = data.projectName || matchedProject?.name || 'Project Milestone';
+    const resolvedUserName =
+      data.userName ||
+      (matchedUser ? `${matchedUser.firstName} ${matchedUser.lastName}`.trim() : 'Contributor');
+    const resolvedUserEmail = data.userEmail || matchedUser?.email || '';
+
     const newEarning: ContributorEarning = {
       ...data,
-      id: `earn-${Date.now().toString().slice(-4)}`,
+      id: `earn-${Date.now().toString().slice(-6)}-${Math.random().toString(36).slice(2, 5)}`,
+      userName: resolvedUserName,
+      userEmail: resolvedUserEmail,
+      projectName: resolvedProjectName,
+      paymentDate: data.paymentDate || nowIso.split('T')[0],
+      createdAt: data.createdAt || nowIso,
+      creditedBy: data.creditedBy || currentUser?.email || 'admin@nexora.ai',
+      source: data.source || 'admin_manual_credit',
     };
-    setEarnings((prev) => [newEarning, ...prev]);
+
+    setEarnings((prev) => {
+      const next = [newEarning, ...prev];
+      saveStorage('earnings', next);
+      return next;
+    });
+
+    saveEarningToFirestore(newEarning).catch(() => {});
+    if (authToken) {
+      fetch(`${API_BASE}/api/earnings`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(newEarning),
+      }).catch(() => {});
+    }
 
     const notif: NotificationItem = {
       id: `notif-${Date.now()}`,
       userId: data.userId,
-      title: 'Earnings Credited! 💵',
-      message: `$${data.amount.toFixed(2)} was credited to your available balance for "${data.projectName}".`,
+      title: 'Earnings Credited!',
+      message: `$${data.amount.toFixed(2)} was credited to your available balance for "${resolvedProjectName}" (Admin-issued earning credit).`,
       type: 'payment',
-      date: new Date().toISOString().split('T')[0],
+      date: nowIso.split('T')[0],
       read: false,
     };
     setNotifications((prev) => [notif, ...prev]);
   };
 
   const updateEarningStatus = (id: string, status: 'Available' | 'Paid' | 'Processing') => {
-    setEarnings((prev) =>
-      prev.map((e) => (e.id === id ? { ...e, status } : e))
+    setEarnings((prev) => {
+      const next = prev.map((e) => {
+        if (e.id === id) {
+          const updated = { ...e, status };
+          saveEarningToFirestore(updated).catch(() => {});
+          return updated;
+        }
+        return e;
+      });
+      saveStorage('earnings', next);
+      return next;
+    });
+
+    if (authToken) {
+      fetch(`${API_BASE}/api/earnings/${id}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ status }),
+      }).catch(() => {});
+    }
+  };
+
+  const verifyAdminSession = async (password: string): Promise<{ success: boolean; message?: string }> => {
+    if (!currentUser || currentUser.role !== 'admin') {
+      return { success: false, message: 'Administrator session required.' };
+    }
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: currentUser.email || 'admin@nexora.ai', password: password.trim() }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && data?.token) {
+        setAuthToken(data.token);
+        return { success: true };
+      }
+      return { success: false, message: data?.message || 'Invalid administrator password.' };
+    } catch {
+      return { success: false, message: 'Unable to reach authentication server.' };
+    }
+  };
+
+  const executeBulkEarningCredit = async (params: {
+    batchId: string;
+    emails: string[];
+    projectName: string;
+    amountPerUser: number;
+    adminPassword?: string;
+  }): Promise<BulkCreditBatchResponse> => {
+    if (!currentUser || currentUser.role !== 'admin') {
+      throw new Error('Unauthorized: only administrators can issue bulk earning credits.');
+    }
+
+    let tokenToUse = authToken;
+    if (!tokenToUse && params.adminPassword) {
+      const verifyRes = await fetch(`${API_BASE}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: currentUser.email || 'admin@nexora.ai',
+          password: params.adminPassword.trim(),
+        }),
+      });
+      const verifyData = await verifyRes.json();
+      if (verifyRes.ok && verifyData?.success && verifyData?.token) {
+        tokenToUse = verifyData.token;
+        setAuthToken(verifyData.token);
+      } else {
+        throw new Error(verifyData?.message || 'Administrator verification failed.');
+      }
+    }
+
+    if (!tokenToUse) {
+      throw new Error('AUTH_REQUIRED');
+    }
+
+    // Ensure all registered client-side contributor profiles referenced in the batch exist on server
+    const normalizedSet = new Set(params.emails.map((e) => e.trim().toLowerCase()));
+    const matchedClientUsers = users.filter(
+      (u) => u.role !== 'admin' && u.email && normalizedSet.has(u.email.trim().toLowerCase())
     );
+    if (matchedClientUsers.length > 0) {
+      await fetch(`${API_BASE}/api/users/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ users: matchedClientUsers }),
+      }).catch(() => {});
+    }
+
+    const res = await fetch(`${API_BASE}/api/earnings/bulk-credit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tokenToUse}`,
+      },
+      body: JSON.stringify({
+        batchId: params.batchId,
+        emails: params.emails,
+        projectName: params.projectName,
+        amountPerUser: params.amountPerUser,
+      }),
+    });
+
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      if (res.status === 401) {
+        setAuthToken(null);
+        throw new Error('AUTH_REQUIRED');
+      }
+      throw new Error(data?.message || 'Bulk earning credit failed.');
+    }
+
+    const batchRes = data as BulkCreditBatchResponse;
+    const newEarnings = batchRes.succeeded
+      .map((s) => s.earning)
+      .filter((e): e is ContributorEarning => Boolean(e));
+
+    if (newEarnings.length > 0) {
+      setEarnings((prev) => {
+        const map = new Map<string, ContributorEarning>();
+        for (const e of prev) map.set(e.id, e);
+        for (const e of newEarnings) map.set(e.id, e);
+        const merged = Array.from(map.values()).sort((a, b) =>
+          (b.createdAt || b.paymentDate || '').localeCompare(a.createdAt || a.paymentDate || '')
+        );
+        saveStorage('earnings', merged);
+        return merged;
+      });
+
+      if (!batchRes.duplicatePrevented) {
+        const creditNotifs: NotificationItem[] = newEarnings.map((earn) => ({
+          id: `notif-${earn.id}`,
+          userId: earn.userId,
+          title: `Earnings Credited: $${earn.amount.toFixed(2)}`,
+          message: `Admin credited $${earn.amount.toFixed(2)} USD to your account for "${earn.projectName}" (Admin-issued earning credit).`,
+          type: 'payment',
+          date: earn.paymentDate,
+          read: false,
+        }));
+        setNotifications((prev) => {
+          const existingIds = new Set(prev.map((n) => n.id));
+          const uniqueNew = creditNotifs.filter((n) => !existingIds.has(n.id));
+          const next = [...uniqueNew, ...prev];
+          saveStorage('notifications', next);
+          return next;
+        });
+
+        saveBulkEarningsAtomicallyToFirestore(newEarnings, batchRes).catch(() => {});
+      }
+    }
+
+    return batchRes;
+  };
+
+  const fetchBulkCreditBatches = async (): Promise<BulkCreditBatchResponse[]> => {
+    if (!authToken || currentUser?.role !== 'admin') return [];
+    try {
+      const res = await fetch(`${API_BASE}/api/earnings/bulk-batches`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      return Array.isArray(data?.batches) ? data.batches : [];
+    } catch {
+      return [];
+    }
   };
 
   // Withdrawals
@@ -2203,7 +2545,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, message: 'Withdrawal amount must be greater than $0.00.' };
     }
 
-    const userEarnings = earnings.filter((e) => e.userId === currentUser.id);
+    const normCurrentEmail = currentUser.email.toLowerCase();
+    const userEarnings = earnings.filter(
+      (e) =>
+        e.userId === currentUser.id ||
+        (e.userEmail && e.userEmail.toLowerCase() === normCurrentEmail)
+    );
     const availableTotal = userEarnings
       .filter((e) => e.status === 'Available')
       .reduce((sum, e) => sum + e.amount, 0);
@@ -2211,7 +2558,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const pendingWithdrawalTotal = withdrawals
       .filter(
         (w) =>
-          w.userId === currentUser.id &&
+          (w.userId === currentUser.id ||
+            (w.userEmail && w.userEmail.toLowerCase() === normCurrentEmail)) &&
           (w.status === 'Withdrawal Requested' || w.status === 'Processing')
       )
       .reduce((sum, w) => sum + w.amount, 0);
@@ -2283,20 +2631,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (status === 'Paid') {
       let remainingToDeduct = target.amount;
-      setEarnings((prev) =>
-        prev.map((earn) => {
-          if (earn.userId === target.userId && earn.status === 'Available' && remainingToDeduct > 0) {
+      const targetEmail = (target.userEmail || '').toLowerCase();
+      const updatedIds: string[] = [];
+      setEarnings((prev) => {
+        const next = prev.map((earn) => {
+          const belongsToUser =
+            earn.userId === target.userId ||
+            (targetEmail && earn.userEmail && earn.userEmail.toLowerCase() === targetEmail);
+          if (belongsToUser && earn.status === 'Available' && remainingToDeduct > 0) {
+            updatedIds.push(earn.id);
             if (earn.amount <= remainingToDeduct) {
               remainingToDeduct -= earn.amount;
-              return { ...earn, status: 'Paid' as const };
             } else {
               remainingToDeduct = 0;
-              return { ...earn, status: 'Paid' as const };
             }
+            const updatedEarn = { ...earn, status: 'Paid' as const };
+            saveEarningToFirestore(updatedEarn).catch(() => {});
+            return updatedEarn;
           }
           return earn;
-        })
-      );
+        });
+        saveStorage('earnings', next);
+        return next;
+      });
+      if (authToken && updatedIds.length > 0) {
+        updatedIds.forEach((eid) => {
+          fetch(`${API_BASE}/api/earnings/${eid}/status`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({ status: 'Paid' }),
+          }).catch(() => {});
+        });
+      }
     }
 
     const notif: NotificationItem = {
@@ -2439,6 +2808,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return next;
     });
 
+    // Cascade-remove all submissions tied to this quick task
+    setQuickTaskSubmissions((prev) => {
+      const next = prev.filter((s) => s.taskId !== id);
+      saveStorage('quickTaskSubmissions', next);
+      return next;
+    });
+
     try {
       await fetch(`${API_BASE}/api/quick-tasks/${id}`, {
         method: 'DELETE',
@@ -2448,8 +2824,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     deleteQuickTaskFromFirestore(id).catch(() => {});
+    deleteQuickTaskSubmissionsForTaskFromFirestore(id).catch(() => {});
 
     return true;
+  };
+
+  const clearAllQuickTasks = async (): Promise<{
+    success: boolean;
+    deletedTasks: number;
+    deletedSubmissions: number;
+  }> => {
+    const deletedTasks = quickTasks.length;
+    const deletedSubmissions = quickTaskSubmissions.length;
+
+    setQuickTasks([]);
+    saveStorage('quickTasks', []);
+    setQuickTaskSubmissions([]);
+    saveStorage('quickTaskSubmissions', []);
+
+    try {
+      await fetch(`${API_BASE}/api/quick-tasks`, {
+        method: 'DELETE',
+      });
+    } catch (err) {
+      console.warn('Clear all quick tasks server notice:', err);
+    }
+
+    await clearAllQuickTasksAndSubmissionsFromFirestore().catch(() => ({
+      deletedTasks: 0,
+      deletedSubmissions: 0,
+    }));
+
+    return {
+      success: true,
+      deletedTasks,
+      deletedSubmissions,
+    };
   };
 
   // =================== QUICK TASK SUBMISSIONS ===================
@@ -2588,6 +2998,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
+  const deleteQuickTaskSubmission = async (id: string): Promise<boolean> => {
+    setQuickTaskSubmissions((prev) => {
+      const next = prev.filter((s) => s.id !== id);
+      saveStorage('quickTaskSubmissions', next);
+      return next;
+    });
+
+    try {
+      await fetch(`${API_BASE}/api/quick-task-submissions/${id}`, {
+        method: 'DELETE',
+      });
+    } catch (err) {
+      console.warn('Delete quick task submission server notice:', err);
+    }
+
+    deleteQuickTaskSubmissionFromFirestore(id).catch(() => {});
+
+    return true;
+  };
+
   // =================== PROJECT PAYMENT RECORDS (ADMIN NOTEBOOK) ===================
 
   const createProjectPaymentRecord = async (
@@ -2612,23 +3042,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return next;
     });
 
-    // Save to Firestore asynchronously
-    saveProjectPaymentRecordToFirestore(newRecord).catch(() => {});
-
     // Save to Server REST API
+    let persistedRecord = newRecord;
     try {
-      await fetch(`${API_BASE}/api/project-payment-records`, {
+      const res = await fetch(`${API_BASE}/api/project-payment-records`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newRecord),
       });
+      if (res.ok) {
+        const resData = await res.json();
+        if (resData.success && resData.record) {
+          persistedRecord = resData.record;
+        }
+      }
     } catch (e) {
       console.warn('Failed to save project payment record to API:', e);
     }
 
+    // Save to Firestore asynchronously with guaranteed clean object
+    saveProjectPaymentRecordToFirestore(persistedRecord).catch(() => {});
+
+    // Ensure state and storage have the authoritative final record
+    setProjectPaymentRecords((prev) => {
+      const map = new Map<string, ProjectPaymentRecord>();
+      for (const r of prev) map.set(r.id, r);
+      map.set(persistedRecord.id, persistedRecord);
+      const next = Array.from(map.values()).sort((a, b) => {
+        const d = (b.paymentDate || '').localeCompare(a.paymentDate || '');
+        if (d !== 0) return d;
+        return (b.createdAt || '').localeCompare(a.createdAt || '');
+      });
+      saveStorage('projectPaymentRecords', next);
+      return next;
+    });
+
     return {
       success: true,
-      record: newRecord,
+      record: persistedRecord,
       message: 'Project payment record saved successfully.',
     };
   };
@@ -2759,8 +3210,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!currentUser) {
       return { totalEarnings: 0, availableBalance: 0, withdrawnAmount: 0, pendingWithdrawal: 0 };
     }
-    const myEarnings = earnings.filter((e) => e.userId === currentUser.id);
-    const myWithdrawals = withdrawals.filter((w) => w.userId === currentUser.id);
+    const normCurrentEmail = currentUser.email.toLowerCase();
+    const myEarnings = earnings.filter(
+      (e) =>
+        e.userId === currentUser.id ||
+        (e.userEmail && e.userEmail.toLowerCase() === normCurrentEmail)
+    );
+    const myWithdrawals = withdrawals.filter(
+      (w) =>
+        w.userId === currentUser.id ||
+        (w.userEmail && w.userEmail.toLowerCase() === normCurrentEmail)
+    );
 
     const totalEarnings = myEarnings.reduce((acc, curr) => acc + curr.amount, 0);
 
@@ -2988,6 +3448,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addEarning,
         updateEarningStatus,
 
+        hasAdminSessionToken: Boolean(authToken && currentUser?.role === 'admin'),
+        verifyAdminSession,
+        executeBulkEarningCredit,
+        fetchBulkCreditBatches,
+
         withdrawals,
         requestWithdrawal,
         updateWithdrawalStatus,
@@ -3001,10 +3466,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         createQuickTask,
         updateQuickTask,
         deleteQuickTask,
+        clearAllQuickTasks,
 
         quickTaskSubmissions,
         submitQuickTask,
         updateQuickTaskSubmissionStatus,
+        deleteQuickTaskSubmission,
 
         projectPaymentRecords,
         createProjectPaymentRecord,

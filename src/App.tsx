@@ -29,6 +29,7 @@ import { AdminApplicationsView } from './components/admin/AdminApplicationsView'
 import { AdminApprovedContributorsView } from './components/admin/AdminApprovedContributorsView';
 import { AdminProjectUpdatesView } from './components/admin/AdminProjectUpdatesView';
 import { AdminPaymentsView } from './components/admin/AdminPaymentsView';
+import { AdminBulkEarningCreditView } from './components/admin/AdminBulkEarningCreditView';
 import { AdminProjectPaymentRecordsView } from './components/admin/AdminProjectPaymentRecordsView';
 import { AdminUsersView } from './components/admin/AdminUsersView';
 import { AdminSettingsView } from './components/admin/AdminSettingsView';
@@ -327,6 +328,7 @@ const AppContent: React.FC = () => {
                   initialProjectId={adminCreditTarget?.projectId}
                 />
               )}
+              {adminTab === 'bulk-earning-credit' && <AdminBulkEarningCreditView />}
               {adminTab === 'project-payment-records' && <AdminProjectPaymentRecordsView />}
               {adminTab === 'maintenance' && <AdminMaintenanceView />}
               {adminTab === 'settings' && <AdminSettingsView onNavigateToMaintenance={() => setAdminTab('maintenance')} />}

@@ -216,7 +216,34 @@ export interface ContributorEarning {
   currency: string;
   status: 'Available' | 'Paid' | 'Processing';
   paymentDate: string;
+  createdAt?: string;
+  creditedBy?: string;
+  source?: 'admin_bulk_credit' | 'admin_manual_credit' | 'milestone';
+  batchId?: string;
   notes?: string;
+}
+
+export interface BulkCreditBatchResultItem {
+  email: string;
+  userId?: string;
+  userName?: string;
+  amount?: number;
+  earning?: ContributorEarning;
+  status: 'success' | 'failed';
+  reason?: string;
+}
+
+export interface BulkCreditBatchResponse {
+  success: boolean;
+  batchId: string;
+  projectName: string;
+  amountPerUser: number;
+  totalCreditedAmount: number;
+  duplicatePrevented?: boolean;
+  message: string;
+  succeeded: BulkCreditBatchResultItem[];
+  failed: BulkCreditBatchResultItem[];
+  createdAt: string;
 }
 
 export interface WithdrawalRequest {
