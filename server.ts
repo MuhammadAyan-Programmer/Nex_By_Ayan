@@ -1,5 +1,6 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
@@ -22,6 +23,7 @@ import type {
 } from './server/db.ts';
 import {
   sendVerificationEmail,
+  sendNdaCopyEmail,
   getSafeEmailConfig,
   saveStoredEmailConfig,
   testEmailConnection,
@@ -31,6 +33,11 @@ import {
   updateMaintenanceConfig,
   toggleMaintenance,
 } from './server/maintenanceService.ts';
+import {
+  generateSignedNdaPdf,
+  getOrGenerateNdaPdf,
+} from './server/ndaPdfService.ts';
+import { computeSha256 } from './server/ndaContent.ts';
 
 dotenv.config();
 
@@ -44,7 +51,14 @@ db.init().catch((err) => {
 
 // CORS and Preflight headers for production & cross-origin deployment
 app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin;
+  if (origin) {
+    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Vary', 'Origin');
+    res.header('Access-Control-Allow-Credentials', 'true');
+  } else {
+    res.header('Access-Control-Allow-Origin', '*');
+  }
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
   if (req.method === 'OPTIONS') {
@@ -56,9 +70,10 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-// =================== SERVER-SIDE AUTHENTICATION HELPERS ===================
+// =================== SERVER-SIDE AUTHENTICATION & NDA GUARD HELPERS ===================
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_COOKIE_NAME = 'nexora_session';
 
 interface SessionPayload {
   uid: string;
@@ -109,10 +124,70 @@ function verifySessionToken(token: string): SessionPayload | null {
   }
 }
 
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  const cookies: Record<string, string> = {};
+  if (!header) return cookies;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const key = part.slice(0, idx).trim();
+      const val = part.slice(idx + 1).trim();
+      try {
+        cookies[key] = decodeURIComponent(val);
+      } catch {
+        cookies[key] = val;
+      }
+    }
+  }
+  return cookies;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const fwdProto = req.headers['x-forwarded-proto'];
+  if (typeof fwdProto === 'string' && fwdProto.split(',')[0].trim() === 'https') {
+    return true;
+  }
+  return Boolean(req.secure);
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const secure = isHttpsRequest(req);
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+    secure ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax',
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const secure = isHttpsRequest(req);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    'HttpOnly',
+    'Path=/',
+    'Max-Age=0',
+    secure ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax',
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
 async function resolveAuthenticatedUser(req: Request): Promise<StoredUser | null> {
+  let token: string | null = null;
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice(7).trim();
+  }
+  if (!token) {
+    const cookies = parseCookies(req);
+    if (cookies[SESSION_COOKIE_NAME]) {
+      token = cookies[SESSION_COOKIE_NAME];
+    }
+  }
   if (!token) return null;
   const payload = verifySessionToken(token);
   if (!payload) return null;
@@ -121,7 +196,35 @@ async function resolveAuthenticatedUser(req: Request): Promise<StoredUser | null
   return user;
 }
 
+function checkCookieCsrfOrigin(req: Request, res: Response): boolean {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return true;
+  }
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost !== host) {
+        res.status(403).json({
+          success: false,
+          code: 'CSRF_ORIGIN_MISMATCH',
+          message: 'Cross-origin cookie mutation blocked.',
+        });
+        return false;
+      }
+    } catch {}
+  }
+  return true;
+}
+
 async function requireAuth(req: Request, res: Response, next: NextFunction) {
+  if (!checkCookieCsrfOrigin(req, res)) return;
   const user = await resolveAuthenticatedUser(req);
   if (!user) {
     return res.status(401).json({
@@ -134,7 +237,76 @@ async function requireAuth(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+async function requireNdaSigned(req: Request, res: Response, next: NextFunction) {
+  const user = (req as any).authUser as StoredUser | undefined;
+  if (!user) {
+    return res.status(401).json({
+      success: false,
+      code: 'AUTH_REQUIRED',
+      message: 'Authentication required.',
+    });
+  }
+  if (user.role !== 'admin') {
+    const approval = user.approvalStatus || 'approved';
+    if (approval === 'pending') {
+      return res.status(403).json({
+        success: false,
+        code: 'PENDING_APPROVAL',
+        message: 'Your account is pending admin approval.',
+      });
+    }
+    if (approval === 'rejected') {
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_REJECTED',
+        message: user.rejectionReason || 'Your account registration was rejected.',
+      });
+    }
+  }
+  const ndaStatus = await db.getNdaStatusForUser(user);
+  if (ndaStatus.requiresSignature) {
+    return res.status(403).json({
+      success: false,
+      code: 'NDA_REQUIRED',
+      message: `You must read and sign Contributor NDA v${ndaStatus.activeVersion} before accessing Nexora Workforce.`,
+      activeVersion: ndaStatus.activeVersion,
+      redirectTo: '/nda',
+    });
+  }
+  (req as any).ndaStatus = ndaStatus;
+  next();
+}
+
+async function enforceNdaIfAuthenticated(req: Request, res: Response, next: NextFunction) {
+  const user = await resolveAuthenticatedUser(req);
+  if (user) {
+    (req as any).authUser = user;
+    if (user.role !== 'admin') {
+      const approval = user.approvalStatus || 'approved';
+      if (approval === 'pending' || approval === 'rejected') {
+        return res.status(403).json({
+          success: false,
+          code: approval === 'pending' ? 'PENDING_APPROVAL' : 'ACCOUNT_REJECTED',
+          message: 'Account approval required.',
+        });
+      }
+    }
+    const ndaStatus = await db.getNdaStatusForUser(user);
+    if (ndaStatus.requiresSignature) {
+      return res.status(403).json({
+        success: false,
+        code: 'NDA_REQUIRED',
+        message: `You must read and sign Contributor NDA v${ndaStatus.activeVersion} before accessing Nexora Workforce.`,
+        activeVersion: ndaStatus.activeVersion,
+        redirectTo: '/nda',
+      });
+    }
+  }
+  next();
+}
+
 async function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  if (!checkCookieCsrfOrigin(req, res)) return;
   const user = await resolveAuthenticatedUser(req);
   if (!user) {
     return res.status(401).json({
@@ -150,8 +322,56 @@ async function requireAdmin(req: Request, res: Response, next: NextFunction) {
       message: 'Administrator privileges are required to perform this action.',
     });
   }
+  const ndaStatus = await db.getNdaStatusForUser(user);
+  if (ndaStatus.requiresSignature) {
+    return res.status(403).json({
+      success: false,
+      code: 'NDA_REQUIRED',
+      message: `You must sign active NDA v${ndaStatus.activeVersion} before accessing administrator tools.`,
+      activeVersion: ndaStatus.activeVersion,
+      redirectTo: '/nda',
+    });
+  }
   (req as any).authUser = user;
+  (req as any).ndaStatus = ndaStatus;
   next();
+}
+
+// Simple in-memory rate limiter for NDA sign endpoint
+const ndaSignRateBuckets = new Map<string, number[]>();
+function rateLimitNdaSign(req: Request, res: Response, next: NextFunction) {
+  const user = (req as any).authUser as StoredUser | undefined;
+  const key = `${user?.id || 'anon'}:${req.ip || 'unknown'}`;
+  const now = Date.now();
+  const windowMs = 15 * 60 * 1000;
+  const recent = (ndaSignRateBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= 15) {
+    return res.status(429).json({
+      success: false,
+      code: 'RATE_LIMITED',
+      message: 'Too many signing attempts. Please wait a few minutes and try again.',
+    });
+  }
+  recent.push(now);
+  ndaSignRateBuckets.set(key, recent);
+  next();
+}
+
+function escapeCsvCell(value: unknown): string {
+  let str = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function maskCnic(cnic: string): string {
+  const clean = String(cnic || '').trim();
+  if (clean.length <= 4) return '****';
+  return `${'*'.repeat(Math.min(10, clean.length - 4))}${clean.slice(-4)}`;
 }
 
 function parseEmailTokens(input: unknown): string[] {
@@ -187,7 +407,7 @@ apiRouter.get('/health', async (_req: Request, res: Response) => {
 });
 
 // Dynamic Statistics Endpoint (Section 10)
-apiRouter.get('/stats', async (_req: Request, res: Response) => {
+apiRouter.get('/stats', enforceNdaIfAuthenticated, async (_req: Request, res: Response) => {
   try {
     const stats = await db.getStats();
     res.json({ success: true, stats });
@@ -198,9 +418,229 @@ apiRouter.get('/stats', async (_req: Request, res: Response) => {
 
 // =================== AUTHENTICATION API (Section 5) ===================
 
+// =================== FIREBASE AUTH TOKEN VERIFICATION (RS256 PUBLIC CERTS) ===================
+let FIREBASE_PROJECT_ID = '';
+let FIRESTORE_DATABASE_ID = '(default)';
+try {
+  const fbConfigPath = path.join(process.cwd(), 'firebase-applet-config.json');
+  if (fs.existsSync(fbConfigPath)) {
+    const fbCfg = JSON.parse(fs.readFileSync(fbConfigPath, 'utf8'));
+    FIREBASE_PROJECT_ID = String(fbCfg.projectId || '').trim();
+    FIRESTORE_DATABASE_ID = String(fbCfg.firestoreDatabaseId || '(default)').trim();
+  }
+} catch (cfgErr) {
+  console.warn('[Auth] Could not load firebase-applet-config.json:', cfgErr);
+}
+
+const GOOGLE_SECURETOKEN_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let cachedGoogleCerts: Record<string, string> = {};
+let cachedGoogleCertsExpiresAt = 0;
+
+async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && now < cachedGoogleCertsExpiresAt && Object.keys(cachedGoogleCerts).length > 0) {
+    return cachedGoogleCerts;
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const resp = await fetch(GOOGLE_SECURETOKEN_CERTS_URL, { signal: controller.signal });
+    clearTimeout(timeout);
+    if (!resp.ok) {
+      return cachedGoogleCerts;
+    }
+    const json = (await resp.json()) as Record<string, string>;
+    const cc = resp.headers.get('cache-control') || '';
+    const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+    const maxAgeSec = maxAgeMatch ? parseInt(maxAgeMatch[1], 10) : 3600;
+    cachedGoogleCerts = json;
+    cachedGoogleCertsExpiresAt = Date.now() + Math.max(60, maxAgeSec) * 1000;
+    return cachedGoogleCerts;
+  } catch (err) {
+    clearTimeout(timeout);
+    console.warn('[Auth] Failed to fetch Google Firebase public certs:', err);
+    return cachedGoogleCerts;
+  }
+}
+
+interface VerifiedFirebaseUser {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  name?: string;
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseUser | null> {
+  if (!FIREBASE_PROJECT_ID || !idToken || typeof idToken !== 'string') return null;
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+
+  try {
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (!header || header.alg !== 'RS256' || typeof header.kid !== 'string') {
+      return null;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expectedIss = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+    if (
+      !payload ||
+      payload.aud !== FIREBASE_PROJECT_ID ||
+      payload.iss !== expectedIss ||
+      typeof payload.sub !== 'string' ||
+      !payload.sub.trim() ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= nowSec ||
+      typeof payload.iat !== 'number' ||
+      payload.iat > nowSec + 300 ||
+      typeof payload.email !== 'string' ||
+      !payload.email.trim()
+    ) {
+      return null;
+    }
+
+    let certs = await getGooglePublicCerts(false);
+    let cert = certs[header.kid];
+    if (!cert) {
+      certs = await getGooglePublicCerts(true);
+      cert = certs[header.kid];
+    }
+    if (!cert) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    const sigBuf = Buffer.from(sigB64, 'base64url');
+    if (!verifier.verify(cert, sigBuf)) {
+      return null;
+    }
+
+    return {
+      uid: payload.sub,
+      email: String(payload.email).trim().toLowerCase(),
+      emailVerified: Boolean(payload.email_verified),
+      name: typeof payload.name === 'string' ? payload.name : undefined,
+    };
+  } catch (err) {
+    console.warn('[Auth] Firebase ID token verification failed:', err);
+    return null;
+  }
+}
+
+function decodeFirestoreField(field: any): any {
+  if (!field || typeof field !== 'object') return undefined;
+  if ('stringValue' in field) return field.stringValue;
+  if ('booleanValue' in field) return field.booleanValue;
+  if ('integerValue' in field) return Number(field.integerValue);
+  if ('doubleValue' in field) return Number(field.doubleValue);
+  if ('nullValue' in field) return null;
+  if ('timestampValue' in field) return field.timestampValue;
+  if ('arrayValue' in field) {
+    const vals = field.arrayValue?.values;
+    return Array.isArray(vals) ? vals.map(decodeFirestoreField) : [];
+  }
+  if ('mapValue' in field) {
+    const out: Record<string, any> = {};
+    const fields = field.mapValue?.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeFirestoreField(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+async function fetchFirestoreUserByEmail(
+  email: string,
+  firebaseIdToken?: string
+): Promise<Partial<StoredUser> | null> {
+  if (!FIREBASE_PROJECT_ID) return null;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/${encodeURIComponent(FIRESTORE_DATABASE_ID)}/documents:runQuery`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (firebaseIdToken) {
+      headers.Authorization = `Bearer ${firebaseIdToken}`;
+    }
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'users' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'email' },
+              op: 'EQUAL',
+              value: { stringValue: email.trim().toLowerCase() },
+            },
+          },
+          limit: 1,
+        },
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!resp.ok) return null;
+    const rows = (await resp.json()) as any[];
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+    const docObj = rows.find((r) => r && r.document && r.document.fields)?.document;
+    if (!docObj || !docObj.fields) return null;
+
+    const decoded: Record<string, any> = {};
+    for (const [k, v] of Object.entries(docObj.fields)) {
+      decoded[k] = decodeFirestoreField(v);
+    }
+    const docIdFromPath =
+      typeof docObj.name === 'string' ? docObj.name.split('/').pop() : undefined;
+
+    return {
+      id: decoded.id || docIdFromPath,
+      firstName: decoded.firstName,
+      lastName: decoded.lastName,
+      displayName: decoded.displayName,
+      email: decoded.email ? String(decoded.email).trim().toLowerCase() : email.trim().toLowerCase(),
+      phone: decoded.phone || '',
+      country: decoded.country || '',
+      languages: Array.isArray(decoded.languages) ? decoded.languages : [],
+      languageProficiency:
+        decoded.languageProficiency && typeof decoded.languageProficiency === 'object'
+          ? decoded.languageProficiency
+          : {},
+      skills: Array.isArray(decoded.skills) ? decoded.skills : [],
+      verifiedSkills: Array.isArray(decoded.verifiedSkills) ? decoded.verifiedSkills : undefined,
+      endorsedSkills: Array.isArray(decoded.endorsedSkills) ? decoded.endorsedSkills : undefined,
+      experience: decoded.experience || '',
+      cvLink: decoded.cvLink,
+      resumeUrl: decoded.resumeUrl,
+      role: 'contributor',
+      approvalStatus: decoded.approvalStatus,
+      approvalDate: decoded.approvalDate || undefined,
+      rejectionReason: decoded.rejectionReason || undefined,
+      isEmailVerified: decoded.isEmailVerified ?? decoded.emailVerified ?? true,
+      emailVerified: decoded.emailVerified ?? decoded.isEmailVerified ?? true,
+      profileStatus: decoded.profileStatus || 'Incomplete',
+      avatar: decoded.avatar,
+      status: decoded.status || 'active',
+      createdAt: decoded.createdAt,
+      nda_signed_version: decoded.nda_signed_version || null,
+      nda_signed_at: decoded.nda_signed_at || null,
+    };
+  } catch (err) {
+    clearTimeout(timeout);
+    console.warn('[Auth] Firestore user lookup error:', err);
+    return null;
+  }
+}
+
 // Unified Login Endpoint: email + password (Single Admin + Contributors)
 apiRouter.post('/auth/login', async (req: Request, res: Response) => {
-  const { email, password } = req.body || {};
+  const { email, password, firebaseIdToken } = req.body || {};
 
   if (!email || !password) {
     return res.status(400).json({
@@ -226,30 +666,113 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
     user = await db.getUserByEmail(CANONICAL_ADMIN_EMAIL);
   }
 
-  if (!user) {
-    return res.status(401).json({
-      success: false,
-      message: 'Invalid email or password. Please verify your credentials and try again.',
-    });
-  }
-
   // Cryptographic password verification (scrypt hash comparison)
   let passwordMatches = Boolean(
-    user.password &&
+    user &&
+      user.password &&
       (verifyPassword(inputPassword, user.password) ||
         verifyPassword(trimmedPassword, user.password))
   );
 
-  // Admin credential check: strictly verify against CANONICAL_ADMIN_PASSWORD
-  if (user.role === 'admin' || isAdminAttempt) {
-    if (trimmedPassword === CANONICAL_ADMIN_PASSWORD || (user.password && verifyPassword(trimmedPassword, user.password))) {
+  // Admin credential check: strictly verify against CANONICAL_ADMIN_PASSWORD (never bypassed via Firebase)
+  if ((user && user.role === 'admin') || isAdminAttempt) {
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid email or password. Please verify your credentials and try again.',
+      });
+    }
+    if (
+      trimmedPassword === CANONICAL_ADMIN_PASSWORD ||
+      (user.password && verifyPassword(trimmedPassword, user.password))
+    ) {
       passwordMatches = true;
     } else {
       passwordMatches = false;
     }
+  } else if ((!user || !passwordMatches) && firebaseIdToken) {
+    // Verified Firebase Auth fallback: handles contributors stored in Firebase Auth / Firestore
+    // (e.g. synced without a password hash or registered when server storage was unavailable)
+    const verifiedFb = await verifyFirebaseIdToken(String(firebaseIdToken));
+    if (verifiedFb && verifiedFb.email === normalizedEmail) {
+      const fbProfile = await fetchFirestoreUserByEmail(normalizedEmail, String(firebaseIdToken));
+      const hashedInput = hashPassword(inputPassword);
+
+      if (user) {
+        const updates: Partial<StoredUser> = {
+          password: hashedInput,
+          isEmailVerified: true,
+          emailVerified: true,
+        };
+        if (
+          fbProfile?.approvalStatus &&
+          user.approvalStatus !== 'rejected' &&
+          user.status !== 'suspended'
+        ) {
+          updates.approvalStatus = fbProfile.approvalStatus;
+          if (fbProfile.approvalDate && !user.approvalDate) {
+            updates.approvalDate = fbProfile.approvalDate;
+          }
+        }
+        user = (await db.updateUser(user.id, updates)) || user;
+        passwordMatches = true;
+      } else {
+        const displayParts = (verifiedFb.name || '').trim().split(/\s+/).filter(Boolean);
+        const derivedFirst =
+          fbProfile?.firstName ||
+          displayParts[0] ||
+          normalizedEmail.split('@')[0] ||
+          'Contributor';
+        const derivedLast =
+          fbProfile?.lastName ||
+          (displayParts.length > 1 ? displayParts.slice(1).join(' ') : '');
+        const resolvedApproval: 'pending' | 'approved' | 'rejected' = fbProfile
+          ? fbProfile.approvalStatus || 'approved'
+          : 'pending';
+
+        const created = await db.createUser({
+          id: fbProfile?.id || `usr-${Date.now().toString().slice(-5)}`,
+          firstName: String(derivedFirst).trim(),
+          lastName: String(derivedLast).trim(),
+          displayName: fbProfile?.displayName,
+          email: normalizedEmail,
+          password: hashedInput,
+          phone: fbProfile?.phone || '',
+          country: fbProfile?.country || 'United States',
+          languages: fbProfile?.languages?.length ? fbProfile.languages : ['English'],
+          languageProficiency:
+            fbProfile?.languageProficiency && Object.keys(fbProfile.languageProficiency).length > 0
+              ? fbProfile.languageProficiency
+              : { English: 'Native / Fluent' },
+          skills: fbProfile?.skills?.length ? fbProfile.skills : ['Translation & Localization'],
+          verifiedSkills: fbProfile?.verifiedSkills,
+          endorsedSkills: fbProfile?.endorsedSkills,
+          experience: fbProfile?.experience || 'Independent Contributor & Linguist',
+          cvLink: fbProfile?.cvLink,
+          resumeUrl: fbProfile?.resumeUrl,
+          role: 'contributor',
+          approvalStatus: resolvedApproval,
+          approvalDate: fbProfile?.approvalDate,
+          rejectionReason: fbProfile?.rejectionReason,
+          isEmailVerified: true,
+          emailVerified: true,
+          profileStatus: fbProfile?.profileStatus || 'Incomplete',
+          avatar:
+            fbProfile?.avatar ||
+            ((derivedFirst[0] || 'U') + (derivedLast[0] || '')).toUpperCase(),
+          status: fbProfile?.status === 'suspended' ? 'suspended' : 'active',
+          createdAt: fbProfile?.createdAt || new Date().toISOString().split('T')[0],
+          requiresEmailVerification: false,
+          nda_signed_version: fbProfile?.nda_signed_version ?? null,
+          nda_signed_at: fbProfile?.nda_signed_at ?? null,
+        });
+        user = created;
+        passwordMatches = true;
+      }
+    }
   }
 
-  if (!passwordMatches) {
+  if (!user || !passwordMatches) {
     return res.status(401).json({
       success: false,
       message: 'Invalid email or password. Please verify your credentials and try again.',
@@ -276,7 +799,22 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
   // 3. Newly registered users who are pending approval cannot access until approved by Admin.
   // 4. Rejected users cannot log in.
   if (user.role !== 'admin') {
-    const approval = user.approvalStatus || 'approved';
+    let approval = user.approvalStatus || 'approved';
+    if (approval === 'pending') {
+      const fbCheck = await fetchFirestoreUserByEmail(
+        normalizedEmail,
+        firebaseIdToken ? String(firebaseIdToken) : undefined
+      );
+      if (fbCheck?.approvalStatus && fbCheck.approvalStatus !== 'pending') {
+        approval = fbCheck.approvalStatus;
+        user =
+          (await db.updateUser(user.id, {
+            approvalStatus: approval,
+            approvalDate: fbCheck.approvalDate || (approval === 'approved' ? new Date().toISOString() : undefined),
+            rejectionReason: fbCheck.rejectionReason,
+          })) || user;
+      }
+    }
     if (approval === 'pending') {
       return res.status(403).json({
         success: false,
@@ -301,12 +839,37 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
     email: user.email,
     role: user.role || 'contributor',
   });
+  setSessionCookie(req, res, token);
+  const ndaStatus = await db.getNdaStatusForUser(user);
   return res.json({
     success: true,
     role: user.role || 'contributor',
     token,
     user: safeUser,
+    ndaStatus,
   });
+});
+
+// Session verification endpoint (returns current authenticated user & NDA status)
+apiRouter.get('/auth/me', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const authUser = (req as any).authUser as StoredUser;
+    const { password: _, ...safeUser } = authUser;
+    const ndaStatus = await db.getNdaStatusForUser(authUser);
+    return res.json({
+      success: true,
+      user: safeUser,
+      ndaStatus,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// Server-side logout (clears HttpOnly session cookie)
+apiRouter.post('/auth/logout', (req: Request, res: Response) => {
+  clearSessionCookie(req, res);
+  return res.json({ success: true, message: 'Signed out successfully.' });
 });
 
 // Verification Token Endpoint (supports both /auth/verify-token and /auth/verify-email)
@@ -498,11 +1061,16 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
   }
 });
 
-// =================== USERS API (Section 1) ===================
+// =================== USERS API (Section 1 - Protected by Auth + NDA) ===================
 
-// GET /api/users - Return all registered users
-apiRouter.get('/users', async (_req: Request, res: Response) => {
+// GET /api/users - Return all registered users (Admin gets full list; Contributor gets self only)
+apiRouter.get('/users', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
+    const authUser = (req as any).authUser as StoredUser;
+    if (authUser.role !== 'admin') {
+      const { password: _, ...safeSelf } = authUser;
+      return res.json({ success: true, users: [safeSelf] });
+    }
     const allUsers = await db.getUsers();
     const safeUsers = allUsers.map(({ password: _, ...u }) => u);
     res.json({ success: true, users: safeUsers });
@@ -511,9 +1079,13 @@ apiRouter.get('/users', async (_req: Request, res: Response) => {
   }
 });
 
-// GET /api/users/:id - Return single user
-apiRouter.get('/users/:id', async (req: Request, res: Response) => {
+// GET /api/users/:id - Return single user (Self or Admin only)
+apiRouter.get('/users/:id', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
+    const authUser = (req as any).authUser as StoredUser;
+    if (authUser.role !== 'admin' && authUser.id !== req.params.id) {
+      return res.status(403).json({ success: false, code: 'FORBIDDEN', message: 'Access denied.' });
+    }
     const user = await db.getUserById(req.params.id);
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
@@ -525,8 +1097,8 @@ apiRouter.get('/users/:id', async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/users - Create new user
-apiRouter.post('/users', async (req: Request, res: Response) => {
+// POST /api/users - Create new user (Admin only)
+apiRouter.post('/users', requireAdmin, async (req: Request, res: Response) => {
   try {
     const userData = req.body;
     if (!userData || !userData.email || !userData.firstName) {
@@ -544,7 +1116,7 @@ apiRouter.post('/users', async (req: Request, res: Response) => {
       languageProficiency: userData.languageProficiency || { English: 'Native / Fluent' },
       skills: userData.skills || ['Translation & Localization'],
       experience: userData.experience || 'Contributor',
-      role: userData.role || 'contributor',
+      role: userData.role === 'admin' ? 'contributor' : (userData.role || 'contributor'),
       isEmailVerified: userData.isEmailVerified ?? false,
       profileStatus: userData.profileStatus || 'Incomplete',
       avatar: userData.avatar || (userData.firstName[0] + (userData.lastName?.[0] || '')).toUpperCase(),
@@ -559,12 +1131,45 @@ apiRouter.post('/users', async (req: Request, res: Response) => {
   }
 });
 
-// PUT /api/users/:id - Update existing user
-apiRouter.put('/users/:id', async (req: Request, res: Response) => {
+// PUT /api/users/:id - Update existing user (Self or Admin)
+apiRouter.put('/users/:id', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
+    const authUser = (req as any).authUser as StoredUser;
     const { id } = req.params;
-    const updates = req.body;
-    const updated = await db.updateUser(id, updates);
+    if (authUser.role !== 'admin' && authUser.id !== id) {
+      return res.status(403).json({ success: false, code: 'FORBIDDEN', message: 'Access denied.' });
+    }
+    const rawUpdates = req.body || {};
+    const sanitizedUpdates: Partial<StoredUser> = {};
+    const allowedProfileFields: (keyof StoredUser)[] = [
+      'firstName',
+      'lastName',
+      'displayName',
+      'bio',
+      'phone',
+      'country',
+      'languages',
+      'languageProficiency',
+      'skills',
+      'experience',
+      'cvLink',
+      'resumeUrl',
+      'resumeText',
+      'profileStatus',
+      'avatar',
+    ];
+    for (const key of allowedProfileFields) {
+      if (rawUpdates[key] !== undefined) {
+        (sanitizedUpdates as any)[key] = rawUpdates[key];
+      }
+    }
+    if (authUser.role === 'admin') {
+      if (rawUpdates.verifiedSkills !== undefined) sanitizedUpdates.verifiedSkills = rawUpdates.verifiedSkills;
+      if (rawUpdates.endorsedSkills !== undefined) sanitizedUpdates.endorsedSkills = rawUpdates.endorsedSkills;
+      if (rawUpdates.status !== undefined) sanitizedUpdates.status = rawUpdates.status;
+    }
+
+    const updated = await db.updateUser(id, sanitizedUpdates);
     if (!updated) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
@@ -575,8 +1180,8 @@ apiRouter.put('/users/:id', async (req: Request, res: Response) => {
   }
 });
 
-// DELETE /api/users/:id - Delete user
-apiRouter.delete('/users/:id', async (req: Request, res: Response) => {
+// DELETE /api/users/:id - Delete user (Admin only)
+apiRouter.delete('/users/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const deleted = await db.deleteUser(id);
@@ -589,8 +1194,8 @@ apiRouter.delete('/users/:id', async (req: Request, res: Response) => {
   }
 });
 
-// PATCH /api/users/:id/status - Toggle active/suspended
-apiRouter.patch('/users/:id/status', async (req: Request, res: Response) => {
+// PATCH /api/users/:id/status - Toggle active/suspended (Admin only)
+apiRouter.patch('/users/:id/status', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const user = await db.getUserById(id);
@@ -606,8 +1211,8 @@ apiRouter.patch('/users/:id/status', async (req: Request, res: Response) => {
   }
 });
 
-// PATCH /api/users/:id/approve - Approve user registration
-apiRouter.patch('/users/:id/approve', async (req: Request, res: Response) => {
+// PATCH /api/users/:id/approve - Approve user registration (Admin only)
+apiRouter.patch('/users/:id/approve', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const user = await db.getUserById(id);
@@ -622,8 +1227,8 @@ apiRouter.patch('/users/:id/approve', async (req: Request, res: Response) => {
   }
 });
 
-// PATCH /api/users/:id/reject - Reject user registration
-apiRouter.patch('/users/:id/reject', async (req: Request, res: Response) => {
+// PATCH /api/users/:id/reject - Reject user registration (Admin only)
+apiRouter.patch('/users/:id/reject', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { reason } = req.body || {};
@@ -639,8 +1244,8 @@ apiRouter.patch('/users/:id/reject', async (req: Request, res: Response) => {
   }
 });
 
-// PATCH /api/users/:id/approval-status - Update user approval status
-apiRouter.patch('/users/:id/approval-status', async (req: Request, res: Response) => {
+// PATCH /api/users/:id/approval-status - Update user approval status (Admin only)
+apiRouter.patch('/users/:id/approval-status', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { status, reason } = req.body || {};
@@ -659,10 +1264,14 @@ apiRouter.patch('/users/:id/approval-status', async (req: Request, res: Response
   }
 });
 
-// PATCH /api/users/:id/verify-email - Toggle email verification
-apiRouter.patch('/users/:id/verify-email', async (req: Request, res: Response) => {
+// PATCH /api/users/:id/verify-email - Toggle email verification (Self or Admin)
+apiRouter.patch('/users/:id/verify-email', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
+    const authUser = (req as any).authUser as StoredUser;
     const { id } = req.params;
+    if (authUser.role !== 'admin' && authUser.id !== id) {
+      return res.status(403).json({ success: false, code: 'FORBIDDEN', message: 'Access denied.' });
+    }
     const user = await db.getUserById(id);
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found.' });
@@ -678,7 +1287,7 @@ apiRouter.patch('/users/:id/verify-email', async (req: Request, res: Response) =
 });
 
 // POST /api/users/:id/verify-skill - Toggle skill endorsement / verification by admin
-apiRouter.post('/users/:id/verify-skill', async (req: Request, res: Response) => {
+apiRouter.post('/users/:id/verify-skill', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { skill } = req.body || {};
@@ -711,8 +1320,8 @@ apiRouter.post('/users/:id/verify-skill', async (req: Request, res: Response) =>
   }
 });
 
-// POST /api/users/sync - Client-to-server users sync (preserves existing data from localStorage)
-apiRouter.post('/users/sync', async (req: Request, res: Response) => {
+// POST /api/users/sync - Client-to-server users sync (Admin only)
+apiRouter.post('/users/sync', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { users: incomingUsers, user: singleUser } = req.body || {};
     const list = Array.isArray(incomingUsers) ? incomingUsers : singleUser ? [singleUser] : [];
@@ -741,8 +1350,8 @@ apiRouter.post('/users/sync', async (req: Request, res: Response) => {
 
 // =================== EMAIL DELIVERY & SMTP ADMINISTRATION ===================
 
-// GET /api/admin/email-config - Get current email provider and status
-apiRouter.get('/admin/email-config', async (_req: Request, res: Response) => {
+// GET /api/admin/email-config - Get current email provider and status (Admin only)
+apiRouter.get('/admin/email-config', requireAdmin, async (_req: Request, res: Response) => {
   try {
     const config = getSafeEmailConfig();
     res.json({ success: true, config });
@@ -751,8 +1360,8 @@ apiRouter.get('/admin/email-config', async (_req: Request, res: Response) => {
   }
 });
 
-// POST /api/admin/email-config - Save email credentials (Gmail App Password, Brevo, Resend, or SMTP)
-apiRouter.post('/admin/email-config', async (req: Request, res: Response) => {
+// POST /api/admin/email-config - Save email credentials (Admin only)
+apiRouter.post('/admin/email-config', requireAdmin, async (req: Request, res: Response) => {
   try {
     const body = req.body || {};
     saveStoredEmailConfig(body);
@@ -763,8 +1372,8 @@ apiRouter.post('/admin/email-config', async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/admin/email-test - Dispatch a real test email to check connectivity & delivery
-apiRouter.post('/admin/email-test', async (req: Request, res: Response) => {
+// POST /api/admin/email-test - Dispatch a real test email (Admin only)
+apiRouter.post('/admin/email-test', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { targetEmail } = req.body || {};
     if (!targetEmail) {
@@ -789,8 +1398,8 @@ apiRouter.get('/maintenance', async (_req: Request, res: Response) => {
   }
 });
 
-// POST /api/maintenance - Update maintenance schedule & status
-apiRouter.post('/maintenance', async (req: Request, res: Response) => {
+// POST /api/maintenance - Update maintenance schedule & status (Admin only)
+apiRouter.post('/maintenance', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { enabled, startDateTime, endDateTime, title, message, updatedBy } = req.body || {};
     const updates: any = {};
@@ -811,8 +1420,8 @@ apiRouter.post('/maintenance', async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/maintenance/toggle - Quick toggle
-apiRouter.post('/maintenance/toggle', async (req: Request, res: Response) => {
+// POST /api/maintenance/toggle - Quick toggle (Admin only)
+apiRouter.post('/maintenance/toggle', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { enabled, updatedBy } = req.body || {};
     const info = toggleMaintenance(enabled, updatedBy || 'admin@nexora.ai');
@@ -828,8 +1437,8 @@ apiRouter.post('/maintenance/toggle', async (req: Request, res: Response) => {
 
 // =================== PROJECTS API (Section 1) ===================
 
-// GET /api/projects - Return all projects
-apiRouter.get('/projects', async (_req: Request, res: Response) => {
+// GET /api/projects - Public browse for unauthenticated landing page; blocked if authenticated & unsigned NDA
+apiRouter.get('/projects', enforceNdaIfAuthenticated, async (_req: Request, res: Response) => {
   try {
     const projects = await db.getProjects();
     res.json({ success: true, projects });
@@ -838,8 +1447,8 @@ apiRouter.get('/projects', async (_req: Request, res: Response) => {
   }
 });
 
-// GET /api/projects/:id - Return single project
-apiRouter.get('/projects/:id', async (req: Request, res: Response) => {
+// GET /api/projects/:id - Single project (blocked if authenticated & unsigned NDA)
+apiRouter.get('/projects/:id', enforceNdaIfAuthenticated, async (req: Request, res: Response) => {
   try {
     const project = await db.getProjectById(req.params.id);
     if (!project) {
@@ -851,8 +1460,8 @@ apiRouter.get('/projects/:id', async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/projects - Create project
-apiRouter.post('/projects', async (req: Request, res: Response) => {
+// POST /api/projects - Create project (Admin only)
+apiRouter.post('/projects', requireAdmin, async (req: Request, res: Response) => {
   try {
     const projectData = req.body;
     if (!projectData || !projectData.name) {
@@ -875,8 +1484,8 @@ apiRouter.post('/projects', async (req: Request, res: Response) => {
   }
 });
 
-// PUT /api/projects/:id - Update project
-apiRouter.put('/projects/:id', async (req: Request, res: Response) => {
+// PUT /api/projects/:id - Update project (Admin only)
+apiRouter.put('/projects/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const projectData = req.body;
@@ -891,8 +1500,8 @@ apiRouter.put('/projects/:id', async (req: Request, res: Response) => {
   }
 });
 
-// PATCH /api/projects/:id/status - Change project status
-apiRouter.patch('/projects/:id/status', async (req: Request, res: Response) => {
+// PATCH /api/projects/:id/status - Change project status (Admin only)
+apiRouter.patch('/projects/:id/status', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
@@ -907,8 +1516,8 @@ apiRouter.patch('/projects/:id/status', async (req: Request, res: Response) => {
   }
 });
 
-// DELETE /api/projects/:id - Delete project
-apiRouter.delete('/projects/:id', async (req: Request, res: Response) => {
+// DELETE /api/projects/:id - Delete project (Admin only)
+apiRouter.delete('/projects/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const deleted = await db.deleteProject(id);
@@ -922,8 +1531,8 @@ apiRouter.delete('/projects/:id', async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/projects/sync - Sync projects from client
-apiRouter.post('/projects/sync', async (req: Request, res: Response) => {
+// POST /api/projects/sync - Sync projects from client (Admin only)
+apiRouter.post('/projects/sync', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { projects: incomingProjects } = req.body || {};
     if (Array.isArray(incomingProjects)) {
@@ -946,22 +1555,37 @@ apiRouter.post('/projects/sync', async (req: Request, res: Response) => {
 
 // =================== APPLICATIONS API (Section 1 & 7) ===================
 
-// GET /api/applications - Return all applications
-apiRouter.get('/applications', async (_req: Request, res: Response) => {
+// GET /api/applications - Return applications (All for admin, own only for contributor)
+apiRouter.get('/applications', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
+    const authUser = (req as any).authUser as StoredUser;
     const applications = await db.getApplications();
+    if (authUser.role !== 'admin') {
+      const own = applications.filter(
+        (a) => a.userId === authUser.id || a.userEmail.toLowerCase() === authUser.email.toLowerCase()
+      );
+      return res.json({ success: true, applications: own });
+    }
     res.json({ success: true, applications });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
   }
 });
 
-// GET /api/applications/:id - Return single application
-apiRouter.get('/applications/:id', async (req: Request, res: Response) => {
+// GET /api/applications/:id - Return single application (Self or Admin)
+apiRouter.get('/applications/:id', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
+    const authUser = (req as any).authUser as StoredUser;
     const application = await db.getApplicationById(req.params.id);
     if (!application) {
       return res.status(404).json({ success: false, message: 'Application not found' });
+    }
+    if (
+      authUser.role !== 'admin' &&
+      application.userId !== authUser.id &&
+      application.userEmail.toLowerCase() !== authUser.email.toLowerCase()
+    ) {
+      return res.status(403).json({ success: false, code: 'FORBIDDEN', message: 'Access denied.' });
     }
     res.json({ success: true, application });
   } catch (err: any) {
@@ -969,9 +1593,10 @@ apiRouter.get('/applications/:id', async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/applications - Submit new application (Section 7)
-apiRouter.post('/applications', async (req: Request, res: Response) => {
+// POST /api/applications - Submit new application (Authenticated + NDA signed)
+apiRouter.post('/applications', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
+    const authUser = (req as any).authUser as StoredUser;
     const appData = req.body;
     if (!appData || !appData.projectId) {
       return res.status(400).json({ success: false, message: 'Project ID is required' });
@@ -979,6 +1604,12 @@ apiRouter.post('/applications', async (req: Request, res: Response) => {
 
     const newApp: StoredApplication = {
       ...appData,
+      userId: authUser.role === 'admin' && appData.userId ? appData.userId : authUser.id,
+      userEmail: authUser.role === 'admin' && appData.userEmail ? appData.userEmail : authUser.email,
+      userName:
+        authUser.role === 'admin' && appData.userName
+          ? appData.userName
+          : `${authUser.firstName} ${authUser.lastName}`.trim(),
       id: appData.id || `app-${Date.now().toString().slice(-5)}`,
       status: 'Applied', // Strictly 'Applied' on initial submission; cannot be pre-approved
       appliedDate: appData.appliedDate || new Date().toISOString().split('T')[0],
@@ -986,12 +1617,16 @@ apiRouter.post('/applications', async (req: Request, res: Response) => {
 
     await db.createApplication(newApp);
     const allApps = await db.getApplications();
+    const scopedApps =
+      authUser.role === 'admin'
+        ? allApps
+        : allApps.filter((a) => a.userId === authUser.id || a.userEmail.toLowerCase() === authUser.email.toLowerCase());
     const allProjects = await db.getProjects();
 
     res.json({
       success: true,
       application: newApp,
-      applications: allApps,
+      applications: scopedApps,
       projects: allProjects,
     });
   } catch (err: any) {
@@ -999,7 +1634,7 @@ apiRouter.post('/applications', async (req: Request, res: Response) => {
   }
 });
 
-// PUT & PATCH /api/applications/:id - Review & update application status (Section 7)
+// PUT & PATCH /api/applications/:id - Review & update application status (Admin only)
 const handleUpdateApplication = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -1029,11 +1664,11 @@ const handleUpdateApplication = async (req: Request, res: Response) => {
   }
 };
 
-apiRouter.put('/applications/:id', handleUpdateApplication);
-apiRouter.patch('/applications/:id', handleUpdateApplication);
+apiRouter.put('/applications/:id', requireAdmin, handleUpdateApplication);
+apiRouter.patch('/applications/:id', requireAdmin, handleUpdateApplication);
 
-// DELETE /api/applications/:id - Delete application
-apiRouter.delete('/applications/:id', async (req: Request, res: Response) => {
+// DELETE /api/applications/:id - Delete application (Admin only)
+apiRouter.delete('/applications/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const deleted = await db.deleteApplication(id);
@@ -1048,8 +1683,8 @@ apiRouter.delete('/applications/:id', async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/applications/sync - Sync applications from client
-apiRouter.post('/applications/sync', async (req: Request, res: Response) => {
+// POST /api/applications/sync - Sync applications from client (Admin only)
+apiRouter.post('/applications/sync', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { applications: incomingApps } = req.body || {};
     if (Array.isArray(incomingApps)) {
@@ -1071,8 +1706,8 @@ apiRouter.post('/applications/sync', async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/applications/bulk-approve - Bulk approve applications
-apiRouter.post('/applications/bulk-approve', async (req: Request, res: Response) => {
+// POST /api/applications/bulk-approve - Bulk approve applications (Admin only)
+apiRouter.post('/applications/bulk-approve', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { ids } = req.body || {};
     if (Array.isArray(ids) && ids.length > 0) {
@@ -1088,7 +1723,7 @@ apiRouter.post('/applications/bulk-approve', async (req: Request, res: Response)
 
 // =================== PROJECT UPDATES API ===================
 
-apiRouter.get('/project-updates', async (_req: Request, res: Response) => {
+apiRouter.get('/project-updates', requireAuth, requireNdaSigned, async (_req: Request, res: Response) => {
   try {
     const updates = await db.getUpdates();
     res.json({ success: true, updates });
@@ -1097,7 +1732,7 @@ apiRouter.get('/project-updates', async (_req: Request, res: Response) => {
   }
 });
 
-apiRouter.post('/project-updates', async (req: Request, res: Response) => {
+apiRouter.post('/project-updates', requireAdmin, async (req: Request, res: Response) => {
   try {
     const updateData = req.body;
     const newUpdate: StoredProjectUpdate = {
@@ -1113,7 +1748,7 @@ apiRouter.post('/project-updates', async (req: Request, res: Response) => {
   }
 });
 
-apiRouter.delete('/project-updates/:id', async (req: Request, res: Response) => {
+apiRouter.delete('/project-updates/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     await db.deleteUpdate(id);
@@ -1125,8 +1760,8 @@ apiRouter.delete('/project-updates/:id', async (req: Request, res: Response) => 
 
 // =================== QUICK TASKS API ===================
 
-// GET /api/quick-tasks - List all quick tasks
-apiRouter.get('/quick-tasks', async (_req: Request, res: Response) => {
+// GET /api/quick-tasks - List all quick tasks (Auth + NDA signed)
+apiRouter.get('/quick-tasks', requireAuth, requireNdaSigned, async (_req: Request, res: Response) => {
   try {
     const tasks = await db.getQuickTasks();
     res.json({ success: true, tasks });
@@ -1135,8 +1770,8 @@ apiRouter.get('/quick-tasks', async (_req: Request, res: Response) => {
   }
 });
 
-// GET /api/quick-tasks/:id - Single quick task
-apiRouter.get('/quick-tasks/:id', async (req: Request, res: Response) => {
+// GET /api/quick-tasks/:id - Single quick task (Auth + NDA signed)
+apiRouter.get('/quick-tasks/:id', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const task = await db.getQuickTaskById(id);
@@ -1149,8 +1784,8 @@ apiRouter.get('/quick-tasks/:id', async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/quick-tasks - Create quick task
-apiRouter.post('/quick-tasks', async (req: Request, res: Response) => {
+// POST /api/quick-tasks - Create quick task (Admin only)
+apiRouter.post('/quick-tasks', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { title, description, instructions, submissionRequirements, referenceLink, reward, status, id } = req.body || {};
     if (!title || !description || !instructions) {
@@ -1172,8 +1807,8 @@ apiRouter.post('/quick-tasks', async (req: Request, res: Response) => {
   }
 });
 
-// PUT /api/quick-tasks/:id - Update quick task
-apiRouter.put('/quick-tasks/:id', async (req: Request, res: Response) => {
+// PUT /api/quick-tasks/:id - Update quick task (Admin only)
+apiRouter.put('/quick-tasks/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const updates = req.body || {};
@@ -1187,8 +1822,8 @@ apiRouter.put('/quick-tasks/:id', async (req: Request, res: Response) => {
   }
 });
 
-// DELETE /api/quick-tasks - Remove all quick tasks and all associated submissions
-apiRouter.delete('/quick-tasks', async (_req: Request, res: Response) => {
+// DELETE /api/quick-tasks - Remove all quick tasks and all associated submissions (Admin only)
+apiRouter.delete('/quick-tasks', requireAdmin, async (_req: Request, res: Response) => {
   try {
     const result = await db.clearAllQuickTasksAndSubmissions();
     res.json({
@@ -1201,8 +1836,8 @@ apiRouter.delete('/quick-tasks', async (_req: Request, res: Response) => {
   }
 });
 
-// DELETE /api/quick-tasks/:id - Delete quick task and cascade-delete its submissions
-apiRouter.delete('/quick-tasks/:id', async (req: Request, res: Response) => {
+// DELETE /api/quick-tasks/:id - Delete quick task and cascade-delete its submissions (Admin only)
+apiRouter.delete('/quick-tasks/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const deleted = await db.deleteQuickTask(id);
@@ -1217,11 +1852,12 @@ apiRouter.delete('/quick-tasks/:id', async (req: Request, res: Response) => {
 
 // =================== QUICK TASK SUBMISSIONS API ===================
 
-// GET /api/quick-task-submissions - List submissions (filter by taskId and/or userId)
-apiRouter.get('/quick-task-submissions', async (req: Request, res: Response) => {
+// GET /api/quick-task-submissions - List submissions (Admin sees all; contributor sees own only)
+apiRouter.get('/quick-task-submissions', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
+    const authUser = (req as any).authUser as StoredUser;
     const taskId = req.query.taskId as string | undefined;
-    const userId = req.query.userId as string | undefined;
+    const userId = authUser.role === 'admin' ? (req.query.userId as string | undefined) : authUser.id;
     const submissions = await db.getQuickTaskSubmissions(taskId, userId);
     res.json({ success: true, submissions });
   } catch (err: any) {
@@ -1229,23 +1865,28 @@ apiRouter.get('/quick-task-submissions', async (req: Request, res: Response) => 
   }
 });
 
-// GET /api/quick-tasks/:id/submissions - Submissions for a specific task
-apiRouter.get('/quick-tasks/:id/submissions', async (req: Request, res: Response) => {
+// GET /api/quick-tasks/:id/submissions - Submissions for a specific task (Admin or own)
+apiRouter.get('/quick-tasks/:id/submissions', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
+    const authUser = (req as any).authUser as StoredUser;
     const { id } = req.params;
-    const submissions = await db.getQuickTaskSubmissions(id);
+    const submissions = await db.getQuickTaskSubmissions(
+      id,
+      authUser.role === 'admin' ? undefined : authUser.id
+    );
     res.json({ success: true, taskId: id, submissions });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
   }
 });
 
-// POST /api/quick-task-submissions - Submit result for a quick task
-apiRouter.post('/quick-task-submissions', async (req: Request, res: Response) => {
+// POST /api/quick-task-submissions - Submit result for a quick task (Auth + NDA signed)
+apiRouter.post('/quick-task-submissions', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
-    const { taskId, taskTitle, userId, userName, userEmail, submittedUrl, submittedText, id, status } = req.body || {};
-    if (!taskId || !userId) {
-      return res.status(400).json({ success: false, message: 'Task ID and User ID are required.' });
+    const authUser = (req as any).authUser as StoredUser;
+    const { taskId, taskTitle, submittedUrl, submittedText, id } = req.body || {};
+    if (!taskId) {
+      return res.status(400).json({ success: false, message: 'Task ID is required.' });
     }
     if (!submittedUrl && !submittedText) {
       return res.status(400).json({ success: false, message: 'Please provide either a submission URL or text response.' });
@@ -1258,12 +1899,12 @@ apiRouter.post('/quick-task-submissions', async (req: Request, res: Response) =>
       id,
       taskId,
       taskTitle: resolvedTitle,
-      userId,
-      userName: userName || 'Contributor',
-      userEmail: userEmail || '',
+      userId: authUser.id,
+      userName: `${authUser.firstName} ${authUser.lastName}`.trim() || 'Contributor',
+      userEmail: authUser.email,
       submittedUrl: submittedUrl ? String(submittedUrl).trim() : undefined,
       submittedText: submittedText ? String(submittedText).trim() : undefined,
-      status: status || 'pending',
+      status: 'pending',
     });
 
     res.json({
@@ -1276,16 +1917,17 @@ apiRouter.post('/quick-task-submissions', async (req: Request, res: Response) =>
   }
 });
 
-// PATCH /api/quick-task-submissions/:id/status - Review submission (Approved / Rejected / Pending)
-apiRouter.patch('/quick-task-submissions/:id/status', async (req: Request, res: Response) => {
+// PATCH /api/quick-task-submissions/:id/status - Review submission (Admin only)
+apiRouter.patch('/quick-task-submissions/:id/status', requireAdmin, async (req: Request, res: Response) => {
   try {
+    const authUser = (req as any).authUser as StoredUser;
     const { id } = req.params;
     const { status, adminFeedback, reviewedBy } = req.body || {};
     if (!status || !['pending', 'approved', 'rejected'].includes(status)) {
       return res.status(400).json({ success: false, message: 'Status must be pending, approved, or rejected.' });
     }
 
-    const updated = await db.updateQuickTaskSubmissionStatus(id, status, adminFeedback, reviewedBy);
+    const updated = await db.updateQuickTaskSubmissionStatus(id, status, adminFeedback, reviewedBy || authUser.email);
     if (!updated) {
       return res.status(404).json({ success: false, message: 'Submission not found.' });
     }
@@ -1296,8 +1938,8 @@ apiRouter.patch('/quick-task-submissions/:id/status', async (req: Request, res: 
   }
 });
 
-// DELETE /api/quick-task-submissions/:id
-apiRouter.delete('/quick-task-submissions/:id', async (req: Request, res: Response) => {
+// DELETE /api/quick-task-submissions/:id (Admin only)
+apiRouter.delete('/quick-task-submissions/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const deleted = await db.deleteQuickTaskSubmission(id);
@@ -1312,8 +1954,8 @@ apiRouter.delete('/quick-task-submissions/:id', async (req: Request, res: Respon
 
 // =================== PROJECT PAYMENT RECORDS (ADMIN NOTEBOOK) API ===================
 
-// GET /api/project-payment-records - List all manual project payment records
-apiRouter.get('/project-payment-records', async (_req: Request, res: Response) => {
+// GET /api/project-payment-records - List all manual project payment records (Admin only)
+apiRouter.get('/project-payment-records', requireAdmin, async (_req: Request, res: Response) => {
   try {
     const records = await db.getProjectPaymentRecords();
     res.json({ success: true, records });
@@ -1322,8 +1964,8 @@ apiRouter.get('/project-payment-records', async (_req: Request, res: Response) =
   }
 });
 
-// GET /api/project-payment-records/:id - Get single record
-apiRouter.get('/project-payment-records/:id', async (req: Request, res: Response) => {
+// GET /api/project-payment-records/:id - Get single record (Admin only)
+apiRouter.get('/project-payment-records/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const record = await db.getProjectPaymentRecordById(id);
@@ -1336,8 +1978,8 @@ apiRouter.get('/project-payment-records/:id', async (req: Request, res: Response
   }
 });
 
-// POST /api/project-payment-records - Create a new project payment record
-apiRouter.post('/project-payment-records', async (req: Request, res: Response) => {
+// POST /api/project-payment-records - Create a new project payment record (Admin only)
+apiRouter.post('/project-payment-records', requireAdmin, async (req: Request, res: Response) => {
   try {
     const {
       id,
@@ -1392,8 +2034,8 @@ apiRouter.post('/project-payment-records', async (req: Request, res: Response) =
   }
 });
 
-// POST /api/project-payment-records/sync - Sync client-side records to server
-apiRouter.post('/project-payment-records/sync', async (req: Request, res: Response) => {
+// POST /api/project-payment-records/sync - Sync client-side records to server (Admin only)
+apiRouter.post('/project-payment-records/sync', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { records } = req.body || {};
     const list = Array.isArray(records) ? records : [];
@@ -1425,8 +2067,8 @@ apiRouter.post('/project-payment-records/sync', async (req: Request, res: Respon
   }
 });
 
-// PUT /api/project-payment-records/:id - Update an existing project payment record
-apiRouter.put('/project-payment-records/:id', async (req: Request, res: Response) => {
+// PUT /api/project-payment-records/:id - Update an existing project payment record (Admin only)
+apiRouter.put('/project-payment-records/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const {
@@ -1472,8 +2114,8 @@ apiRouter.put('/project-payment-records/:id', async (req: Request, res: Response
   }
 });
 
-// DELETE /api/project-payment-records/:id - Delete a project payment record
-apiRouter.delete('/project-payment-records/:id', async (req: Request, res: Response) => {
+// DELETE /api/project-payment-records/:id - Delete a project payment record (Admin only)
+apiRouter.delete('/project-payment-records/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const deleted = await db.deleteProjectPaymentRecord(id);
@@ -1489,7 +2131,7 @@ apiRouter.delete('/project-payment-records/:id', async (req: Request, res: Respo
 // =================== CONTRIBUTOR EARNINGS & BULK EARNING CREDIT API ===================
 
 // GET /api/earnings - Return earnings (all for admin, own records for contributor)
-apiRouter.get('/earnings', requireAuth, async (req: Request, res: Response) => {
+apiRouter.get('/earnings', requireAuth, requireNdaSigned, async (req: Request, res: Response) => {
   try {
     const authUser = (req as any).authUser as StoredUser;
     if (authUser.role === 'admin') {
@@ -1720,22 +2362,609 @@ apiRouter.get('/earnings/bulk-batches', requireAdmin, async (_req: Request, res:
   }
 });
 
+// =================== CONTRIBUTOR NDA COMPLIANCE & SIGNING API ===================
+
+// GET /api/nda/status - Returns whether current user must sign the active NDA
+apiRouter.get('/nda/status', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const authUser = (req as any).authUser as StoredUser;
+    const ndaStatus = await db.getNdaStatusForUser(authUser);
+    return res.json({ success: true, ndaStatus });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// GET /api/nda/active - Returns active NDA text/version + user's NDA status + prefill hints
+apiRouter.get('/nda/active', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const authUser = (req as any).authUser as StoredUser;
+    const activeNda = await db.getActiveNdaVersion();
+    const ndaStatus = await db.getNdaStatusForUser(authUser);
+    const priorSig = await db.getUserNdaSignature(authUser.id);
+
+    const fullNameFromProfile =
+      authUser.displayName?.trim() ||
+      `${authUser.firstName || ''} ${authUser.lastName || ''}`.trim();
+
+    const prefill = {
+      fullLegalName: priorSig?.full_legal_name || fullNameFromProfile,
+      cnicIdNumber: priorSig?.cnic_id_number || '',
+      dateOfBirth: priorSig?.date_of_birth || '',
+      address: priorSig?.address || '',
+      cityCountry: priorSig?.city_country || authUser.country || '',
+      place: priorSig?.place || authUser.country || '',
+      email: priorSig?.email || authUser.email || '',
+      phone: priorSig?.phone || authUser.phone || '',
+    };
+
+    return res.json({
+      success: true,
+      nda: {
+        id: activeNda.id,
+        version: activeNda.version,
+        title: activeNda.title,
+        full_text: activeNda.full_text,
+        sha256_hash: activeNda.sha256_hash,
+        created_at: activeNda.created_at,
+        is_active: activeNda.is_active,
+      },
+      ndaStatus,
+      prefill,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/nda/sign - Submit and append-only record Contributor's signed NDA
+apiRouter.post('/nda/sign', requireAuth, rateLimitNdaSign, async (req: Request, res: Response) => {
+  try {
+    const authUser = (req as any).authUser as StoredUser;
+
+    if (authUser.role !== 'admin') {
+      const approval = authUser.approvalStatus || 'approved';
+      if (approval === 'pending') {
+        return res.status(403).json({
+          success: false,
+          code: 'PENDING_APPROVAL',
+          message: 'Your account must be approved by an administrator before signing the NDA.',
+        });
+      }
+      if (approval === 'rejected') {
+        return res.status(403).json({
+          success: false,
+          code: 'ACCOUNT_REJECTED',
+          message: 'Rejected accounts cannot sign the Contributor NDA.',
+        });
+      }
+    }
+
+    const activeNda = await db.getActiveNdaVersion();
+    const existingSig = await db.getUserNdaSignature(authUser.id, activeNda.version);
+    if (existingSig) {
+      return res.status(409).json({
+        success: false,
+        code: 'NDA_ALREADY_SIGNED',
+        message: `You have already signed NDA version ${activeNda.version}.`,
+      });
+    }
+
+    const body = req.body || {};
+    const fullLegalName = String(body.fullLegalName || '').trim().slice(0, 150);
+    const cnicIdNumber = String(body.cnicIdNumber || '').trim().slice(0, 64);
+    const dateOfBirth = String(body.dateOfBirth || '').trim().slice(0, 32);
+    const address = String(body.address || '').trim().slice(0, 300);
+    const cityCountry = String(body.cityCountry || '').trim().slice(0, 150);
+    const place = String(body.place || '').trim().slice(0, 120);
+    const email = String(body.email || '').trim().slice(0, 200);
+    const phone = String(body.phone || '').trim().slice(0, 64);
+    const typedSignature = String(body.typedSignature || '').trim().slice(0, 150);
+    const ageConfirmation = body.ageConfirmation === true;
+    const scrolledToBottom = body.scrolledToBottom === true;
+    const ndaTextHash = body.ndaTextHash ? String(body.ndaTextHash).trim() : activeNda.sha256_hash;
+    const signatureImage =
+      typeof body.signatureImage === 'string' && body.signatureImage.trim()
+        ? body.signatureImage.trim()
+        : null;
+
+    if (
+      !fullLegalName ||
+      !cnicIdNumber ||
+      !dateOfBirth ||
+      !address ||
+      !cityCountry ||
+      !place ||
+      !email ||
+      !phone ||
+      !typedSignature
+    ) {
+      return res.status(400).json({
+        success: false,
+        code: 'MISSING_FIELDS',
+        message: 'All required contributor fields and typed signature must be completed.',
+      });
+    }
+
+    if (cnicIdNumber.length < 5) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_CNIC',
+        message: 'Please enter a valid CNIC or national ID number.',
+      });
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_EMAIL',
+        message: 'Please enter a valid email address.',
+      });
+    }
+
+    // Server-side 18+ age verification
+    const dob = new Date(dateOfBirth);
+    if (isNaN(dob.getTime())) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_DOB',
+        message: 'Please provide a valid date of birth.',
+      });
+    }
+    const today = new Date();
+    let age = today.getUTCFullYear() - dob.getUTCFullYear();
+    const monthDiff = today.getUTCMonth() - dob.getUTCMonth();
+    if (monthDiff < 0 || (monthDiff === 0 && today.getUTCDate() < dob.getUTCDate())) {
+      age--;
+    }
+    if (age < 18 || age > 120) {
+      return res.status(400).json({
+        success: false,
+        code: 'AGE_REQUIREMENT_NOT_MET',
+        message: 'You must be at least 18 years old to sign the Contributor NDA.',
+      });
+    }
+
+    if (!ageConfirmation) {
+      return res.status(400).json({
+        success: false,
+        code: 'AGE_CONFIRMATION_REQUIRED',
+        message: 'You must tick the 18+ age and agreement confirmation checkbox.',
+      });
+    }
+
+    if (!scrolledToBottom) {
+      return res.status(400).json({
+        success: false,
+        code: 'SCROLL_REQUIRED',
+        message: 'Please scroll through the entire NDA agreement before signing.',
+      });
+    }
+
+    const normName = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (normName(typedSignature) !== normName(fullLegalName)) {
+      return res.status(400).json({
+        success: false,
+        code: 'SIGNATURE_MISMATCH',
+        message: 'Typed signature must match your Full Legal Name (as on CNIC).',
+      });
+    }
+
+    if (ndaTextHash !== activeNda.sha256_hash) {
+      return res.status(409).json({
+        success: false,
+        code: 'NDA_VERSION_MISMATCH',
+        message: 'The active NDA text has been updated. Please reload and review the latest version.',
+      });
+    }
+
+    if (signatureImage) {
+      if (!signatureImage.startsWith('data:image/png;base64,')) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_SIGNATURE_IMAGE',
+          message: 'Drawn signature must be a valid PNG image.',
+        });
+      }
+      if (signatureImage.length > 550000) {
+        return res.status(400).json({
+          success: false,
+          code: 'SIGNATURE_IMAGE_TOO_LARGE',
+          message: 'Drawn signature image exceeds size limit.',
+        });
+      }
+    }
+
+    const forwardedFor = req.headers['x-forwarded-for'];
+    const clientIp =
+      (typeof forwardedFor === 'string' ? forwardedFor.split(',')[0].trim() : '') ||
+      req.ip ||
+      'unknown';
+    const userAgent = String(req.headers['user-agent'] || 'unknown').slice(0, 300);
+
+    const sigId = `ndasig-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const pdfFilename = `Nexora-Contributor-NDA-v${activeNda.version}-${authUser.id}.pdf`;
+
+    const createdSignature = await db.createNdaSignature({
+      id: sigId,
+      user_id: authUser.id,
+      user_email: authUser.email,
+      nda_version: activeNda.version,
+      nda_text_hash: activeNda.sha256_hash,
+      full_legal_name: fullLegalName,
+      cnic_id_number: cnicIdNumber,
+      date_of_birth: dateOfBirth,
+      address,
+      city_country: cityCountry,
+      place,
+      email,
+      phone,
+      age_confirmed: true,
+      typed_signature: typedSignature,
+      signature_image: signatureImage,
+      scrolled_to_bottom: true,
+      ip_address: clientIp,
+      user_agent: userAgent,
+      pdf_filename: pdfFilename,
+    });
+
+    // Generate archival PDF in private storage
+    let pdfBuffer: Buffer | null = null;
+    try {
+      const pdfResult = await generateSignedNdaPdf(createdSignature, activeNda);
+      pdfBuffer = pdfResult.buffer;
+    } catch (pdfErr) {
+      console.error('[NDA] PDF generation failed:', pdfErr);
+    }
+
+    // Dispatch email copy non-blockingly if an email provider is configured
+    let emailSent = false;
+    if (pdfBuffer) {
+      try {
+        const mailRes = await sendNdaCopyEmail({
+          toEmail: authUser.email,
+          recipientName: fullLegalName,
+          version: activeNda.version,
+          signedAt: createdSignature.signed_at,
+          signatureId: createdSignature.id,
+          pdfBuffer,
+          filename: pdfFilename,
+        });
+        emailSent = Boolean(mailRes.sent);
+      } catch {
+        // Ignore email errors so NDA completion succeeds cleanly
+      }
+    }
+
+    const updatedUser = (await db.getUserById(authUser.id)) || authUser;
+    const ndaStatus = await db.getNdaStatusForUser(updatedUser);
+
+    return res.json({
+      success: true,
+      message: `Contributor NDA v${activeNda.version} signed successfully.`,
+      signatureId: createdSignature.id,
+      signedAt: createdSignature.signed_at,
+      ndaVersion: createdSignature.nda_version,
+      ndaTextHash: createdSignature.nda_text_hash,
+      emailSent,
+      ndaStatus,
+    });
+  } catch (err: any) {
+    if (err?.code === 'NDA_ALREADY_SIGNED') {
+      return res.status(409).json({
+        success: false,
+        code: 'NDA_ALREADY_SIGNED',
+        message: err.message,
+      });
+    }
+    return res.status(500).json({ success: false, message: 'Unable to record NDA signature.' });
+  }
+});
+
+// GET /api/nda/my-pdf - Authenticated user downloads their own signed NDA PDF
+apiRouter.get('/nda/my-pdf', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const authUser = (req as any).authUser as StoredUser;
+    const requestedVersion = typeof req.query.version === 'string' ? req.query.version : undefined;
+    const signature = await db.getUserNdaSignature(authUser.id, requestedVersion);
+    if (!signature) {
+      return res.status(404).json({
+        success: false,
+        code: 'NDA_NOT_FOUND',
+        message: 'No signed NDA record found for your account.',
+      });
+    }
+    const ver =
+      (await db.getNdaVersionByNumber(signature.nda_version)) ||
+      (await db.getActiveNdaVersion());
+    const { buffer, filename } = await getOrGenerateNdaPdf(signature, ver);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(buffer);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: 'Failed to load signed NDA PDF.' });
+  }
+});
+
+// GET /api/nda/admin/overview - Admin compliance overview, unsigned counts, versions & settings
+apiRouter.get('/nda/admin/overview', requireAdmin, async (_req: Request, res: Response) => {
+  try {
+    const [activeVersion, versions, settings, allUsers, allSignatures] = await Promise.all([
+      db.getActiveNdaVersion(),
+      db.getNdaVersions(),
+      db.getNdaSettings(),
+      db.getUsers(),
+      db.getAllNdaSignatures(),
+    ]);
+
+    const sigByUser = new Map<string, typeof allSignatures>();
+    for (const sig of allSignatures) {
+      const arr = sigByUser.get(sig.user_id) || [];
+      arr.push(sig);
+      sigByUser.set(sig.user_id, arr);
+    }
+
+    let signedCount = 0;
+    let unsignedCount = 0;
+    let needsResignCount = 0;
+    let exemptCount = 0;
+
+    const users = allUsers.map((u) => {
+      const userSigs = sigByUser.get(u.id) || [];
+      const activeSig = userSigs.find((s) => s.nda_version === activeVersion.version);
+      const latestSig = activeSig || userSigs[0];
+      const isExempt = u.role === 'admin' && !settings.require_admin_nda;
+
+      let complianceStatus: 'signed' | 'not_signed' | 'needs_resign' | 'exempt';
+      if (isExempt) {
+        complianceStatus = 'exempt';
+        exemptCount++;
+      } else if (activeSig || u.nda_signed_version === activeVersion.version) {
+        complianceStatus = 'signed';
+        signedCount++;
+      } else if (latestSig || u.nda_signed_version) {
+        complianceStatus = 'needs_resign';
+        needsResignCount++;
+        unsignedCount++;
+      } else {
+        complianceStatus = 'not_signed';
+        unsignedCount++;
+      }
+
+      return {
+        userId: u.id,
+        name: u.displayName || `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email,
+        email: u.email,
+        role: u.role,
+        approvalStatus: u.approvalStatus || 'approved',
+        complianceStatus,
+        signedVersion: activeSig?.nda_version || u.nda_signed_version || latestSig?.nda_version || null,
+        signedAt: activeSig?.signed_at || u.nda_signed_at || latestSig?.signed_at || null,
+        signatureId: activeSig?.id || latestSig?.id || null,
+        maskedCnic: latestSig ? maskCnic(latestSig.cnic_id_number) : null,
+        place: latestSig?.place || null,
+        activeVersion: activeVersion.version,
+      };
+    });
+
+    return res.json({
+      success: true,
+      activeVersion: {
+        id: activeVersion.id,
+        version: activeVersion.version,
+        title: activeVersion.title,
+        sha256_hash: activeVersion.sha256_hash,
+        created_at: activeVersion.created_at,
+        full_text: activeVersion.full_text,
+      },
+      versions: versions.map((v) => ({
+        id: v.id,
+        version: v.version,
+        title: v.title,
+        sha256_hash: v.sha256_hash,
+        created_at: v.created_at,
+        is_active: v.is_active,
+        created_by: v.created_by,
+      })),
+      settings,
+      counts: {
+        totalUsers: users.length,
+        signedCount,
+        unsignedCount,
+        needsResignCount,
+        exemptCount,
+      },
+      users,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// GET /api/nda/admin/export-csv - Export NDA compliance table cleanly (never exports CNIC/DOB/address/signature image)
+apiRouter.get('/nda/admin/export-csv', requireAdmin, async (_req: Request, res: Response) => {
+  try {
+    const [activeVersion, settings, allUsers, allSignatures] = await Promise.all([
+      db.getActiveNdaVersion(),
+      db.getNdaSettings(),
+      db.getUsers(),
+      db.getAllNdaSignatures(),
+    ]);
+
+    const sigByUser = new Map<string, typeof allSignatures>();
+    for (const sig of allSignatures) {
+      const arr = sigByUser.get(sig.user_id) || [];
+      arr.push(sig);
+      sigByUser.set(sig.user_id, arr);
+    }
+
+    const header = [
+      'User ID',
+      'Name',
+      'Email',
+      'Role',
+      'Approval Status',
+      'NDA Status',
+      'Signed Version',
+      'Signed At (UTC)',
+      'Active NDA Version',
+    ];
+
+    const rows = allUsers.map((u) => {
+      const userSigs = sigByUser.get(u.id) || [];
+      const activeSig = userSigs.find((s) => s.nda_version === activeVersion.version);
+      const latestSig = activeSig || userSigs[0];
+      const isExempt = u.role === 'admin' && !settings.require_admin_nda;
+      const ndaStatus = isExempt
+        ? 'Exempt (Admin)'
+        : activeSig || u.nda_signed_version === activeVersion.version
+        ? 'Signed'
+        : latestSig || u.nda_signed_version
+        ? 'Needs Re-sign'
+        : 'Not Signed';
+
+      return [
+        escapeCsvCell(u.id),
+        escapeCsvCell(u.displayName || `${u.firstName || ''} ${u.lastName || ''}`.trim()),
+        escapeCsvCell(u.email),
+        escapeCsvCell(u.role),
+        escapeCsvCell(u.approvalStatus || 'approved'),
+        escapeCsvCell(ndaStatus),
+        escapeCsvCell(activeSig?.nda_version || u.nda_signed_version || latestSig?.nda_version || ''),
+        escapeCsvCell(activeSig?.signed_at || u.nda_signed_at || latestSig?.signed_at || ''),
+        escapeCsvCell(activeVersion.version),
+      ].join(',');
+    });
+
+    const csv = [header.join(','), ...rows].join('\r\n');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="nexora-nda-compliance-v${activeVersion.version}.csv"`
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(csv);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// GET /api/nda/admin/signatures/:id/pdf - Admin views or downloads a user's signed NDA PDF
+apiRouter.get('/nda/admin/signatures/:id/pdf', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const signature = await db.getNdaSignatureById(req.params.id);
+    if (!signature) {
+      return res.status(404).json({ success: false, message: 'Signed NDA record not found.' });
+    }
+    const ver =
+      (await db.getNdaVersionByNumber(signature.nda_version)) ||
+      (await db.getActiveNdaVersion());
+    const { buffer, filename } = await getOrGenerateNdaPdf(signature, ver);
+    const asAttachment = req.query.download === '1' || req.query.download === 'true';
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `${asAttachment ? 'attachment' : 'inline'}; filename="${filename}"`
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(buffer);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: 'Failed to retrieve NDA PDF.' });
+  }
+});
+
+// POST /api/nda/admin/versions - Publish a new active NDA version (triggers re-sign for all users)
+apiRouter.post('/nda/admin/versions', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const authUser = (req as any).authUser as StoredUser;
+    const { version, title, fullText, full_text } = req.body || {};
+    const text = full_text ?? fullText ?? '';
+    const created = await db.publishNdaVersion({
+      version: String(version || ''),
+      title: String(title || 'CONTRIBUTOR CONFIDENTIALITY AND NON-DISCLOSURE AGREEMENT'),
+      full_text: String(text),
+      created_by: authUser.email,
+    });
+    return res.json({
+      success: true,
+      message: `Published NDA v${created.version}. All required users must re-sign on their next request.`,
+      version: created,
+    });
+  } catch (err: any) {
+    return res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// PATCH /api/nda/admin/settings - Toggle admin NDA exemption
+apiRouter.patch('/nda/admin/settings', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const authUser = (req as any).authUser as StoredUser;
+    const { requireAdminNda, require_admin_nda } = req.body || {};
+    const nextVal = Boolean(require_admin_nda ?? requireAdminNda);
+    const settings = await db.updateNdaSettings(nextVal, authUser.email);
+    return res.json({
+      success: true,
+      settings,
+      message: nextVal
+        ? 'Admins are now required to sign the active NDA.'
+        : 'Admin accounts are now exempt from NDA signing.',
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // Root health check for /api and /api/health
 apiRouter.get(['/', '/health'], async (_req: Request, res: Response) => {
   res.json({ status: 'ok', service: 'Nexora Workforce API', time: new Date().toISOString() });
 });
 
 // =================== RESET API ===================
-apiRouter.post('/reset', async (_req: Request, res: Response) => {
+apiRouter.post('/reset', requireAdmin, async (_req: Request, res: Response) => {
   res.json({ success: true, message: 'Reset acknowledged.' });
 });
 
 // Mount the API Router strictly on '/api' so root '/' serves the React SPA via Vite
 app.use('/api', apiRouter);
 
-// =================== VITE & STATIC SERVING ===================
+// =================== SERVER-SIDE PAGE ENFORCEMENT & VITE/STATIC SERVING ===================
+
+export async function ndaPageGuardMiddleware(req: Request, res: Response, next: NextFunction) {
+  if (req.method !== 'GET') return next();
+  const reqPath = req.path || '/';
+  if (
+    reqPath === '/nda' ||
+    reqPath.startsWith('/api') ||
+    reqPath.startsWith('/assets') ||
+    reqPath.startsWith('/@') ||
+    reqPath.startsWith('/src') ||
+    reqPath.startsWith('/node_modules') ||
+    Boolean(path.extname(reqPath))
+  ) {
+    return next();
+  }
+  const accept = req.headers.accept || '';
+  if (!accept.includes('text/html') && !accept.includes('*/*')) {
+    return next();
+  }
+  try {
+    const user = await resolveAuthenticatedUser(req);
+    if (user) {
+      const approved = user.role === 'admin' || (user.approvalStatus || 'approved') === 'approved';
+      if (approved) {
+        const ndaStatus = await db.getNdaStatusForUser(user);
+        if (ndaStatus.requiresSignature) {
+          return res.redirect(302, '/nda');
+        }
+      }
+    }
+  } catch {}
+  next();
+}
 
 async function startServer() {
+  app.use(ndaPageGuardMiddleware);
   app.use(express.static(path.join(process.cwd(), 'public')));
 
   if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {

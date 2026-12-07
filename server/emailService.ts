@@ -438,3 +438,175 @@ export async function testEmailConnection(targetEmail: string): Promise<{ succes
     };
   }
 }
+
+export interface SendNdaCopyEmailOptions {
+  toEmail: string;
+  recipientName: string;
+  version: string;
+  signedAt: string;
+  signatureId: string;
+  pdfBuffer: Buffer;
+  filename: string;
+}
+
+/**
+ * Sends a copy of the signed Contributor NDA PDF when an email provider is configured.
+ * Silently skips if no provider is configured so signing never fails.
+ */
+export async function sendNdaCopyEmail(
+  options: SendNdaCopyEmailOptions
+): Promise<{ sent: boolean; skipped?: boolean; provider?: string; error?: string }> {
+  const { toEmail, recipientName, version, signedAt, signatureId, pdfBuffer, filename } = options;
+  const safeName = recipientName?.trim() || 'Contributor';
+  const subject = `Your Signed Nexora Workforce Contributor NDA (v${version})`;
+  const textBody = `Hello ${safeName},
+
+Thank you for completing and signing the Nexora Workforce Contributor Confidentiality and Non-Disclosure Agreement (Version ${version}).
+
+Signing Reference: ${signatureId}
+Signed At (UTC): ${signedAt}
+
+A copy of your executed NDA is attached to this email as a PDF for your records. You can also download it anytime from your Nexora Workforce Profile page.
+
+Best regards,
+Nexora Workforce`;
+
+  const htmlBody = `<!DOCTYPE html>
+<html lang="en">
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; color: #1e293b; background: #f8fafc; padding: 24px;">
+  <div style="max-width: 560px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;">
+    <div style="background: #0f172a; color: #ffffff; padding: 20px 24px;">
+      <strong style="font-size: 16px;">Nexora Workforce</strong>
+      <div style="font-size: 12px; color: #94a3b8; margin-top: 4px;">Contributor NDA Execution Confirmation</div>
+    </div>
+    <div style="padding: 24px;">
+      <p style="margin-top: 0;">Hello <strong>${safeName}</strong>,</p>
+      <p style="font-size: 14px; line-height: 1.6; color: #334155;">
+        Thank you for completing and signing the <strong>Contributor Confidentiality and Non-Disclosure Agreement (Version ${version})</strong>.
+      </p>
+      <div style="background: #f1f5f9; border-radius: 8px; padding: 12px 16px; font-size: 12px; margin: 16px 0;">
+        <div><strong>Signature ID:</strong> ${signatureId}</div>
+        <div style="margin-top: 4px;"><strong>Signed At (UTC):</strong> ${signedAt}</div>
+      </div>
+      <p style="font-size: 13px; color: #475569;">
+        A PDF copy of your executed agreement is attached. You may also download it anytime from your Profile page.
+      </p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  const stored = getStoredEmailConfig();
+
+  // 1. Resend API
+  const resendKey = stored?.resendApiKey || process.env.RESEND_API_KEY;
+  if (resendKey) {
+    try {
+      const fromAddr = stored?.smtpFrom || process.env.SMTP_FROM || 'Nexora Workforce <onboarding@resend.dev>';
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey.trim()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: fromAddr,
+          to: [toEmail],
+          subject,
+          text: textBody,
+          html: htmlBody,
+          attachments: [
+            {
+              filename,
+              content: pdfBuffer.toString('base64'),
+            },
+          ],
+        }),
+      });
+      if (res.ok) {
+        return { sent: true, provider: 'Resend' };
+      }
+    } catch (err: any) {
+      return { sent: false, error: err?.message };
+    }
+  }
+
+  // 2. Brevo API
+  const brevoKey = stored?.brevoApiKey || process.env.BREVO_API_KEY;
+  if (brevoKey) {
+    try {
+      const senderEmail = stored?.smtpUser || process.env.SMTP_USER || process.env.ADMIN_EMAIL || 'verify@nexora.work';
+      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: {
+          'api-key': brevoKey.trim(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          sender: { name: 'Nexora Workforce', email: senderEmail },
+          to: [{ email: toEmail, name: safeName }],
+          subject,
+          textContent: textBody,
+          htmlContent: htmlBody,
+          attachment: [
+            {
+              name: filename,
+              content: pdfBuffer.toString('base64'),
+            },
+          ],
+        }),
+      });
+      if (res.ok) {
+        return { sent: true, provider: 'Brevo' };
+      }
+    } catch (err: any) {
+      return { sent: false, error: err?.message };
+    }
+  }
+
+  // 3. Nodemailer SMTP
+  const smtpUser = stored?.gmailUser || stored?.smtpUser || process.env.SMTP_USER || process.env.GMAIL_USER;
+  const smtpPass = stored?.gmailAppPassword || stored?.smtpPass || process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD;
+  const isGmail = stored?.provider === 'gmail' || (!stored?.smtpHost && Boolean(smtpUser?.toLowerCase().endsWith('@gmail.com')));
+  const smtpHost = stored?.smtpHost || process.env.SMTP_HOST || (isGmail ? 'smtp.gmail.com' : undefined);
+  const smtpPort = stored?.smtpPort || (process.env.SMTP_PORT ? Number(process.env.SMTP_PORT) : 587);
+  const smtpSecure = stored?.smtpSecure ?? (process.env.SMTP_SECURE === 'true' || smtpPort === 465);
+
+  if (smtpUser && smtpPass) {
+    try {
+      const transporter = isGmail
+        ? nodemailer.createTransport({
+            service: 'gmail',
+            auth: { user: smtpUser, pass: smtpPass.replace(/\s+/g, '') },
+          })
+        : nodemailer.createTransport({
+            host: smtpHost,
+            port: smtpPort,
+            secure: smtpSecure,
+            auth: { user: smtpUser, pass: smtpPass },
+          });
+
+      const fromAddress = stored?.smtpFrom || process.env.SMTP_FROM || `Nexora Workforce <${smtpUser}>`;
+      await transporter.sendMail({
+        from: fromAddress,
+        to: toEmail,
+        subject,
+        text: textBody,
+        html: htmlBody,
+        attachments: [
+          {
+            filename,
+            content: pdfBuffer,
+            contentType: 'application/pdf',
+          },
+        ],
+      });
+      return { sent: true, provider: isGmail ? 'Gmail SMTP' : 'Custom SMTP' };
+    } catch (err: any) {
+      return { sent: false, error: err?.message };
+    }
+  }
+
+  return { sent: false, skipped: true };
+}
+

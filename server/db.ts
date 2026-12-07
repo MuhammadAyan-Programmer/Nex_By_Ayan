@@ -2,6 +2,7 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { Pool } from 'pg';
+import { INITIAL_NDA_V1, computeSha256 } from './ndaContent.ts';
 
 export interface StoredUser {
   id: string;
@@ -35,6 +36,8 @@ export interface StoredUser {
   verificationToken?: string;
   verificationTokenExpiresAt?: number;
   requiresEmailVerification?: boolean;
+  nda_signed_version?: string | null;
+  nda_signed_at?: string | null;
 }
 
 export interface StoredProject {
@@ -187,6 +190,59 @@ export interface StoredBulkCreditBatch {
   failed: StoredBulkCreditBatchItem[];
 }
 
+export interface StoredNdaVersion {
+  id: string;
+  version: string;
+  title: string;
+  full_text: string;
+  sha256_hash: string;
+  created_at: string;
+  is_active: boolean;
+  created_by?: string;
+}
+
+export interface StoredNdaSignature {
+  id: string;
+  user_id: string;
+  user_email: string;
+  nda_version: string;
+  nda_text_hash: string;
+  full_legal_name: string;
+  cnic_id_number: string;
+  date_of_birth: string;
+  address: string;
+  city_country: string;
+  place: string;
+  email: string;
+  phone: string;
+  age_confirmed: boolean;
+  typed_signature: string;
+  signature_image?: string | null;
+  scrolled_to_bottom: boolean;
+  ip_address: string;
+  user_agent: string;
+  signed_at: string;
+  pdf_filename?: string;
+}
+
+export interface StoredNdaSettings {
+  require_admin_nda: boolean;
+  updated_at: string;
+  updated_by?: string;
+}
+
+export interface NdaUserStatusInfo {
+  requiresSignature: boolean;
+  signed: boolean;
+  exempt: boolean;
+  activeVersion: string;
+  signedVersion: string | null;
+  signedAt: string | null;
+  needsReSign: boolean;
+  requireAdminNda: boolean;
+  latestSignatureId?: string;
+}
+
 // Password hashing utility using built-in Node crypto (scrypt)
 export function hashPassword(password: string): string {
   if (!password) return '';
@@ -221,9 +277,9 @@ export function verifyPassword(password: string, storedHash?: string): boolean {
   return storedHash === password || storedHash === password.trim();
 }
 
-// Storage path resolution: check if running on Vercel/serverless or if cwd/data is writable
-let DATA_DIR = path.join(process.cwd(), 'data');
-if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION) {
+// Storage path resolution: check if test override, Vercel/serverless, or cwd/data is writable
+let DATA_DIR = process.env.NEXORA_DATA_DIR || path.join(process.cwd(), 'data');
+if (!process.env.NEXORA_DATA_DIR && (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION)) {
   DATA_DIR = path.join('/tmp', 'nexora_data');
 }
 try {
@@ -328,7 +384,15 @@ class DatabaseService {
   private projectPaymentRecordsCache: StoredProjectPaymentRecord[] = [];
   private earningsCache: StoredEarning[] = [];
   private bulkCreditBatchesCache: StoredBulkCreditBatch[] = [];
+  private ndaVersionsCache: StoredNdaVersion[] = [];
+  private ndaSignaturesCache: StoredNdaSignature[] = [];
+  private ndaSettingsCache: StoredNdaSettings = {
+    require_admin_nda: false,
+    updated_at: new Date().toISOString(),
+    updated_by: 'system',
+  };
   private earningsMutex: Promise<void> = Promise.resolve();
+  private ndaMutex: Promise<void> = Promise.resolve();
 
   constructor() {
     const rawUsers = loadJsonFile<StoredUser[]>('users.json', []);
@@ -362,8 +426,21 @@ class DatabaseService {
     this.earningsCache = loadJsonFile<StoredEarning[]>('earnings.json', []);
     this.bulkCreditBatchesCache = loadJsonFile<StoredBulkCreditBatch[]>('bulk_credit_batches.json', []);
 
+    // Load NDA versions, append-only signatures, and settings
+    this.ndaVersionsCache = loadJsonFile<StoredNdaVersion[]>('nda_versions.json', []);
+    if (this.ndaVersionsCache.length === 0) {
+      this.ndaVersionsCache = [INITIAL_NDA_V1];
+    }
+    this.ndaSignaturesCache = loadJsonFile<StoredNdaSignature[]>('nda_signatures.json', []);
+    this.ndaSettingsCache = loadJsonFile<StoredNdaSettings>('nda_settings.json', {
+      require_admin_nda: false,
+      updated_at: new Date().toISOString(),
+      updated_by: 'system',
+    });
+
     // Immediately guarantee single Admin account exists in memory with hashed password
     this.ensureSingleAdminAccount();
+    this.syncUsersNdaFlagsInMemory();
   }
 
   public ensureSingleAdminAccount(): void {
@@ -473,6 +550,7 @@ class DatabaseService {
 
     this.ensureSingleAdminAccount();
     this.recalculateProjectCapacities();
+    await this.backfillExistingUsersNdaStatus();
     this.saveAll();
     this.initialized = true;
   }
@@ -601,6 +679,49 @@ class DatabaseService {
         succeeded JSONB NOT NULL,
         failed JSONB NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS nda_versions (
+        id TEXT PRIMARY KEY,
+        version TEXT UNIQUE NOT NULL,
+        title TEXT NOT NULL,
+        full_text TEXT NOT NULL,
+        sha256_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        is_active BOOLEAN NOT NULL DEFAULT false,
+        created_by TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS nda_signatures (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        user_email TEXT NOT NULL,
+        nda_version TEXT NOT NULL,
+        nda_text_hash TEXT NOT NULL,
+        full_legal_name TEXT NOT NULL,
+        cnic_id_number TEXT NOT NULL,
+        date_of_birth TEXT NOT NULL,
+        address TEXT NOT NULL,
+        city_country TEXT NOT NULL,
+        place TEXT NOT NULL,
+        email TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        age_confirmed BOOLEAN NOT NULL,
+        typed_signature TEXT NOT NULL,
+        signature_image TEXT,
+        scrolled_to_bottom BOOLEAN NOT NULL,
+        ip_address TEXT,
+        user_agent TEXT,
+        signed_at TEXT NOT NULL,
+        pdf_filename TEXT,
+        UNIQUE (user_id, nda_version)
+      );
+
+      CREATE TABLE IF NOT EXISTS nda_settings (
+        id TEXT PRIMARY KEY,
+        require_admin_nda BOOLEAN NOT NULL DEFAULT false,
+        updated_at TEXT NOT NULL,
+        updated_by TEXT
+      );
     `);
 
     // Column additions if upgrading from earlier table versions
@@ -627,6 +748,12 @@ class DatabaseService {
         EXCEPTION WHEN duplicate_column THEN END;
         BEGIN
           ALTER TABLE users ADD COLUMN rejection_reason TEXT;
+        EXCEPTION WHEN duplicate_column THEN END;
+        BEGIN
+          ALTER TABLE users ADD COLUMN nda_signed_version TEXT;
+        EXCEPTION WHEN duplicate_column THEN END;
+        BEGIN
+          ALTER TABLE users ADD COLUMN nda_signed_at TEXT;
         EXCEPTION WHEN duplicate_column THEN END;
       END $$;
     `);
@@ -773,6 +900,8 @@ class DatabaseService {
         approvalDate: r.approval_date,
         rejectionReason: r.rejection_reason,
         createdAt: r.created_at,
+        nda_signed_version: r.nda_signed_version || null,
+        nda_signed_at: r.nda_signed_at || null,
       }));
 
       const projsRes = await this.pool.query("SELECT * FROM projects WHERE id = 'proj-arabic-en-001'");
@@ -889,6 +1018,65 @@ class DatabaseService {
         );
       }
 
+      // Load NDA versions, signatures, and settings from PostgreSQL if present
+      const ndaVerRes = await this.pool.query('SELECT * FROM nda_versions ORDER BY created_at DESC');
+      if (ndaVerRes.rows.length > 0) {
+        this.ndaVersionsCache = ndaVerRes.rows.map((r) => ({
+          id: r.id,
+          version: r.version,
+          title: r.title,
+          full_text: r.full_text,
+          sha256_hash: r.sha256_hash,
+          created_at: r.created_at,
+          is_active: Boolean(r.is_active),
+          created_by: r.created_by || undefined,
+        }));
+      }
+
+      const ndaSigRes = await this.pool.query('SELECT * FROM nda_signatures ORDER BY signed_at DESC');
+      if (ndaSigRes.rows.length > 0) {
+        const sigMap = new Map<string, StoredNdaSignature>();
+        for (const s of this.ndaSignaturesCache) sigMap.set(s.id, s);
+        for (const r of ndaSigRes.rows) {
+          sigMap.set(r.id, {
+            id: r.id,
+            user_id: r.user_id,
+            user_email: r.user_email,
+            nda_version: r.nda_version,
+            nda_text_hash: r.nda_text_hash,
+            full_legal_name: r.full_legal_name,
+            cnic_id_number: r.cnic_id_number,
+            date_of_birth: r.date_of_birth,
+            address: r.address,
+            city_country: r.city_country,
+            place: r.place,
+            email: r.email,
+            phone: r.phone,
+            age_confirmed: Boolean(r.age_confirmed),
+            typed_signature: r.typed_signature,
+            signature_image: r.signature_image || null,
+            scrolled_to_bottom: Boolean(r.scrolled_to_bottom),
+            ip_address: r.ip_address || '',
+            user_agent: r.user_agent || '',
+            signed_at: r.signed_at,
+            pdf_filename: r.pdf_filename || undefined,
+          });
+        }
+        this.ndaSignaturesCache = Array.from(sigMap.values()).sort((a, b) =>
+          (b.signed_at || '').localeCompare(a.signed_at || '')
+        );
+      }
+
+      const ndaSetRes = await this.pool.query("SELECT * FROM nda_settings WHERE id = 'default'");
+      if (ndaSetRes.rows.length > 0) {
+        const r = ndaSetRes.rows[0];
+        this.ndaSettingsCache = {
+          require_admin_nda: Boolean(r.require_admin_nda),
+          updated_at: r.updated_at,
+          updated_by: r.updated_by || undefined,
+        };
+      }
+
       // Maintain single admin account in memory state
       this.ensureSingleAdminAccount();
     } catch (err) {
@@ -906,6 +1094,9 @@ class DatabaseService {
     writeJsonFile('project_payment_records.json', this.projectPaymentRecordsCache);
     writeJsonFile('earnings.json', this.earningsCache);
     writeJsonFile('bulk_credit_batches.json', this.bulkCreditBatchesCache);
+    writeJsonFile('nda_versions.json', this.ndaVersionsCache);
+    writeJsonFile('nda_signatures.json', this.ndaSignaturesCache);
+    writeJsonFile('nda_settings.json', this.ndaSettingsCache);
   }
 
   private recalculateProjectCapacities(): void {
@@ -963,6 +1154,8 @@ class DatabaseService {
             approvalDate: r.approval_date,
             rejectionReason: r.rejection_reason,
             createdAt: r.created_at,
+            nda_signed_version: r.nda_signed_version || null,
+            nda_signed_at: r.nda_signed_at || null,
           };
         }
       } catch (err) {
@@ -1009,6 +1202,8 @@ class DatabaseService {
             approvalDate: r.approval_date,
             rejectionReason: r.rejection_reason,
             createdAt: r.created_at,
+            nda_signed_version: r.nda_signed_version || null,
+            nda_signed_at: r.nda_signed_at || null,
           };
         }
       } catch (err) {
@@ -1051,6 +1246,8 @@ class DatabaseService {
       languages: userData.languages || ['English'],
       languageProficiency: userData.languageProficiency || { English: 'Fluent' },
       skills: userData.skills || [],
+      nda_signed_version: userData.nda_signed_version ?? null,
+      nda_signed_at: userData.nda_signed_at ?? null,
     };
 
     if (this.isPostgres && this.pool) {
@@ -1060,8 +1257,9 @@ class DatabaseService {
             id, first_name, last_name, email, password, phone, country,
             languages, language_proficiency, skills, experience, cv_link,
             resume_text, role, is_email_verified, profile_status, avatar,
-            status, approval_status, approval_date, rejection_reason, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+            status, approval_status, approval_date, rejection_reason, created_at,
+            nda_signed_version, nda_signed_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
           ON CONFLICT (id) DO UPDATE SET
             first_name = EXCLUDED.first_name,
             last_name = EXCLUDED.last_name,
@@ -1091,6 +1289,8 @@ class DatabaseService {
             newUser.approvalDate || null,
             newUser.rejectionReason || null,
             newUser.createdAt,
+            newUser.nda_signed_version || null,
+            newUser.nda_signed_at || null,
           ]
         );
       } catch (err) {
@@ -1126,6 +1326,8 @@ class DatabaseService {
         approvalStatus: userData.approvalStatus || existing.approvalStatus || (existing.role === 'admin' ? 'approved' : 'approved'),
         approvalDate: userData.approvalDate || existing.approvalDate,
         rejectionReason: userData.rejectionReason !== undefined ? userData.rejectionReason : existing.rejectionReason,
+        nda_signed_version: existing.nda_signed_version || userData.nda_signed_version || null,
+        nda_signed_at: existing.nda_signed_at || userData.nda_signed_at || null,
       };
       const idx = this.usersCache.findIndex((u) => u.id === updated.id || u.email.toLowerCase() === norm);
       if (idx >= 0) {
@@ -1137,13 +1339,13 @@ class DatabaseService {
       return updated;
     }
 
-    // Otherwise create brand new user
+    // Otherwise create brand new user (never invent fake default password for synced Firestore users)
     return this.createUser({
       id: userData.id || `usr-${Date.now().toString().slice(-5)}`,
       firstName: userData.firstName || 'Contributor',
       lastName: userData.lastName || '',
       email: norm,
-      password: userData.password || 'Password123@',
+      password: userData.password || '',
       phone: userData.phone || '',
       country: userData.country || 'Global',
       languages: userData.languages || ['English'],
@@ -1153,13 +1355,15 @@ class DatabaseService {
       cvLink: userData.cvLink,
       resumeUrl: userData.resumeUrl,
       resumeText: userData.resumeText,
-      role: userData.role || 'contributor',
+      role: userData.role === 'admin' && norm !== CANONICAL_ADMIN_EMAIL.toLowerCase() ? 'contributor' : (userData.role || 'contributor'),
       isEmailVerified: userData.isEmailVerified ?? true,
       approvalStatus: userData.approvalStatus || 'pending',
       profileStatus: userData.profileStatus || 'Incomplete',
       avatar: userData.avatar || (userData.firstName ? userData.firstName[0].toUpperCase() : 'U'),
       status: userData.status || 'active',
       createdAt: userData.createdAt || new Date().toISOString().split('T')[0],
+      nda_signed_version: userData.nda_signed_version ?? null,
+      nda_signed_at: userData.nda_signed_at ?? null,
     });
   }
 
@@ -1186,8 +1390,10 @@ class DatabaseService {
             languages = $5, language_proficiency = $6, skills = $7,
             experience = $8, cv_link = $9, status = $10, is_email_verified = $11,
             approval_status = $12, approval_date = $13, rejection_reason = $14,
-            password = COALESCE($15, password)
-           WHERE id = $16`,
+            password = COALESCE($15, password),
+            nda_signed_version = $16,
+            nda_signed_at = $17
+           WHERE id = $18`,
           [
             updatedUser.firstName,
             updatedUser.lastName,
@@ -1204,6 +1410,8 @@ class DatabaseService {
             updatedUser.approvalDate || null,
             updatedUser.rejectionReason || null,
             updatedPassword,
+            updatedUser.nda_signed_version ?? null,
+            updatedUser.nda_signed_at ?? null,
             id,
           ]
         );
@@ -2154,6 +2362,429 @@ class DatabaseService {
 
       return { batch: batchRecord, duplicatePrevented: false };
     });
+  }
+
+  // =================== CONTRIBUTOR NDA VERSIONING & SIGNATURES (APPEND-ONLY) ===================
+
+  private runWithNdaLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.ndaMutex.then(fn, fn);
+    this.ndaMutex = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  private syncUsersNdaFlagsInMemory(): void {
+    const sigByUserAndVersion = new Map<string, StoredNdaSignature>();
+    for (const sig of this.ndaSignaturesCache) {
+      const key = `${sig.user_id}::${sig.nda_version}`;
+      if (!sigByUserAndVersion.has(key)) {
+        sigByUserAndVersion.set(key, sig);
+      }
+    }
+
+    const active = this.ndaVersionsCache.find((v) => v.is_active) || this.ndaVersionsCache[0] || INITIAL_NDA_V1;
+    this.usersCache = this.usersCache.map((u) => {
+      const matchingActiveSig = sigByUserAndVersion.get(`${u.id}::${active.version}`);
+      if (matchingActiveSig) {
+        return {
+          ...u,
+          nda_signed_version: matchingActiveSig.nda_version,
+          nda_signed_at: matchingActiveSig.signed_at,
+        };
+      }
+      // Also preserve latest historical version if they signed a previous version, else explicitly null
+      const latestAnySig = this.ndaSignaturesCache.find((s) => s.user_id === u.id);
+      if (latestAnySig) {
+        return {
+          ...u,
+          nda_signed_version: latestAnySig.nda_version,
+          nda_signed_at: latestAnySig.signed_at,
+        };
+      }
+      return {
+        ...u,
+        nda_signed_version: null,
+        nda_signed_at: null,
+      };
+    });
+  }
+
+  public async backfillExistingUsersNdaStatus(): Promise<{
+    totalUsers: number;
+    markedUnsigned: number;
+    verifiedSigned: number;
+    activeVersion: string;
+  }> {
+    return this.runWithNdaLock(async () => {
+      if (this.ndaVersionsCache.length === 0) {
+        this.ndaVersionsCache = [INITIAL_NDA_V1];
+      }
+
+      const active =
+        this.ndaVersionsCache.find((v) => v.is_active) ||
+        this.ndaVersionsCache[0] ||
+        INITIAL_NDA_V1;
+
+      if (this.isPostgres && this.pool) {
+        // Ensure initial NDA v1.0 exists in SQL if empty
+        const existingVersions = await this.pool.query('SELECT COUNT(*)::int AS cnt FROM nda_versions');
+        if ((existingVersions.rows[0]?.cnt || 0) === 0) {
+          await this.pool.query(
+            `INSERT INTO nda_versions (id, version, title, full_text, sha256_hash, created_at, is_active, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (version) DO NOTHING`,
+            [
+              INITIAL_NDA_V1.id,
+              INITIAL_NDA_V1.version,
+              INITIAL_NDA_V1.title,
+              INITIAL_NDA_V1.full_text,
+              INITIAL_NDA_V1.sha256_hash,
+              INITIAL_NDA_V1.created_at,
+              INITIAL_NDA_V1.is_active,
+              INITIAL_NDA_V1.created_by,
+            ]
+          );
+        }
+
+        // Ensure default settings row exists
+        await this.pool.query(
+          `INSERT INTO nda_settings (id, require_admin_nda, updated_at, updated_by)
+           VALUES ('default', $1, $2, $3)
+           ON CONFLICT (id) DO NOTHING`,
+          [
+            this.ndaSettingsCache.require_admin_nda,
+            this.ndaSettingsCache.updated_at,
+            this.ndaSettingsCache.updated_by || 'system',
+          ]
+        );
+      }
+
+      this.syncUsersNdaFlagsInMemory();
+
+      let markedUnsigned = 0;
+      let verifiedSigned = 0;
+
+      for (const user of this.usersCache) {
+        const hasSignedActive = this.ndaSignaturesCache.some(
+          (s) => s.user_id === user.id && s.nda_version === active.version
+        );
+        if (hasSignedActive) {
+          verifiedSigned++;
+        } else {
+          markedUnsigned++;
+        }
+
+        if (this.isPostgres && this.pool) {
+          await this.pool.query(
+            `UPDATE users SET nda_signed_version = $1, nda_signed_at = $2 WHERE id = $3`,
+            [user.nda_signed_version ?? null, user.nda_signed_at ?? null, user.id]
+          );
+        }
+      }
+
+      this.saveAll();
+
+      return {
+        totalUsers: this.usersCache.length,
+        markedUnsigned,
+        verifiedSigned,
+        activeVersion: active.version,
+      };
+    });
+  }
+
+  public async getActiveNdaVersion(): Promise<StoredNdaVersion> {
+    if (this.isPostgres && this.pool) {
+      await this.refreshFromSql();
+    }
+    if (this.ndaVersionsCache.length === 0) {
+      this.ndaVersionsCache = [INITIAL_NDA_V1];
+      this.saveAll();
+    }
+    return this.ndaVersionsCache.find((v) => v.is_active) || this.ndaVersionsCache[0];
+  }
+
+  public async getNdaVersions(): Promise<StoredNdaVersion[]> {
+    if (this.isPostgres && this.pool) {
+      await this.refreshFromSql();
+    }
+    if (this.ndaVersionsCache.length === 0) {
+      this.ndaVersionsCache = [INITIAL_NDA_V1];
+      this.saveAll();
+    }
+    return [...this.ndaVersionsCache].sort((a, b) =>
+      (b.created_at || '').localeCompare(a.created_at || '')
+    );
+  }
+
+  public async getNdaVersionByNumber(version: string): Promise<StoredNdaVersion | undefined> {
+    const versions = await this.getNdaVersions();
+    return versions.find((v) => v.version === version);
+  }
+
+  public async publishNdaVersion(params: {
+    version: string;
+    title: string;
+    full_text: string;
+    created_by: string;
+  }): Promise<StoredNdaVersion> {
+    return this.runWithNdaLock(async () => {
+      const cleanVersion = String(params.version || '').trim();
+      const cleanTitle = String(params.title || '').trim();
+      const rawText = String(params.full_text || '');
+      if (!cleanVersion) {
+        throw new Error('Version string is required (e.g. 2.0).');
+      }
+      if (!cleanTitle) {
+        throw new Error('Agreement title is required.');
+      }
+      if (rawText.trim().length < 50) {
+        throw new Error('Agreement legal text cannot be empty.');
+      }
+      if (this.ndaVersionsCache.some((v) => v.version.toLowerCase() === cleanVersion.toLowerCase())) {
+        throw new Error(`NDA version "${cleanVersion}" already exists. Use a unique version number.`);
+      }
+
+      const newVer: StoredNdaVersion = {
+        id: `nda-v${cleanVersion.replace(/[^a-zA-Z0-9._-]/g, '_')}-${Date.now()}`,
+        version: cleanVersion,
+        title: cleanTitle,
+        full_text: rawText,
+        sha256_hash: computeSha256(rawText),
+        created_at: new Date().toISOString(),
+        is_active: true,
+        created_by: params.created_by,
+      };
+
+      if (this.isPostgres && this.pool) {
+        const client = await this.pool.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query('UPDATE nda_versions SET is_active = false');
+          await client.query(
+            `INSERT INTO nda_versions (id, version, title, full_text, sha256_hash, created_at, is_active, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6, true, $7)`,
+            [
+              newVer.id,
+              newVer.version,
+              newVer.title,
+              newVer.full_text,
+              newVer.sha256_hash,
+              newVer.created_at,
+              newVer.created_by || 'admin',
+            ]
+          );
+          await client.query('COMMIT');
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        } finally {
+          client.release();
+        }
+      }
+
+      this.ndaVersionsCache = this.ndaVersionsCache.map((v) => ({ ...v, is_active: false }));
+      this.ndaVersionsCache.unshift(newVer);
+      this.saveAll();
+      return newVer;
+    });
+  }
+
+  public async getNdaSettings(): Promise<StoredNdaSettings> {
+    if (this.isPostgres && this.pool) {
+      await this.refreshFromSql();
+    }
+    return { ...this.ndaSettingsCache };
+  }
+
+  public async updateNdaSettings(
+    requireAdminNda: boolean,
+    updatedBy: string
+  ): Promise<StoredNdaSettings> {
+    return this.runWithNdaLock(async () => {
+      const next: StoredNdaSettings = {
+        require_admin_nda: Boolean(requireAdminNda),
+        updated_at: new Date().toISOString(),
+        updated_by: updatedBy,
+      };
+
+      if (this.isPostgres && this.pool) {
+        await this.pool.query(
+          `INSERT INTO nda_settings (id, require_admin_nda, updated_at, updated_by)
+           VALUES ('default', $1, $2, $3)
+           ON CONFLICT (id) DO UPDATE SET
+             require_admin_nda = EXCLUDED.require_admin_nda,
+             updated_at = EXCLUDED.updated_at,
+             updated_by = EXCLUDED.updated_by`,
+          [next.require_admin_nda, next.updated_at, next.updated_by || 'admin']
+        );
+      }
+
+      this.ndaSettingsCache = next;
+      this.saveAll();
+      return { ...next };
+    });
+  }
+
+  public async getNdaStatusForUser(user: StoredUser): Promise<NdaUserStatusInfo> {
+    const active = await this.getActiveNdaVersion();
+    const settings = await this.getNdaSettings();
+    const isExempt = user.role === 'admin' && !settings.require_admin_nda;
+
+    const activeSig = this.ndaSignaturesCache.find(
+      (s) => s.user_id === user.id && s.nda_version === active.version
+    );
+    const latestAnySig = this.ndaSignaturesCache.find((s) => s.user_id === user.id);
+
+    const signedActive = Boolean(
+      activeSig || (user.nda_signed_version && user.nda_signed_version === active.version)
+    );
+    const signedVersion = activeSig?.nda_version || user.nda_signed_version || latestAnySig?.nda_version || null;
+    const signedAt = activeSig?.signed_at || user.nda_signed_at || latestAnySig?.signed_at || null;
+    const needsReSign = Boolean(!signedActive && signedVersion && signedVersion !== active.version);
+
+    return {
+      requiresSignature: !isExempt && !signedActive,
+      signed: signedActive,
+      exempt: isExempt,
+      activeVersion: active.version,
+      signedVersion,
+      signedAt,
+      needsReSign,
+      requireAdminNda: settings.require_admin_nda,
+      latestSignatureId: activeSig?.id || latestAnySig?.id,
+    };
+  }
+
+  /**
+   * Strictly append-only NDA signature creation.
+   * No update or delete operations exist on nda_signatures.
+   */
+  public async createNdaSignature(
+    payload: Omit<StoredNdaSignature, 'id' | 'signed_at'> & { id?: string; signed_at?: string }
+  ): Promise<StoredNdaSignature> {
+    return this.runWithNdaLock(async () => {
+      const existing = this.ndaSignaturesCache.find(
+        (s) => s.user_id === payload.user_id && s.nda_version === payload.nda_version
+      );
+      if (existing) {
+        const err: any = new Error(`You have already signed NDA version ${payload.nda_version}.`);
+        err.code = 'NDA_ALREADY_SIGNED';
+        throw err;
+      }
+
+      const signedAt = payload.signed_at || new Date().toISOString();
+      const record: StoredNdaSignature = {
+        ...payload,
+        id: payload.id || `ndasig-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        signed_at: signedAt,
+      };
+
+      if (this.isPostgres && this.pool) {
+        const client = await this.pool.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query(
+            `INSERT INTO nda_signatures (
+              id, user_id, user_email, nda_version, nda_text_hash,
+              full_legal_name, cnic_id_number, date_of_birth, address,
+              city_country, place, email, phone, age_confirmed,
+              typed_signature, signature_image, scrolled_to_bottom,
+              ip_address, user_agent, signed_at, pdf_filename
+            ) VALUES (
+              $1, $2, $3, $4, $5,
+              $6, $7, $8, $9,
+              $10, $11, $12, $13, $14,
+              $15, $16, $17,
+              $18, $19, $20, $21
+            )`,
+            [
+              record.id,
+              record.user_id,
+              record.user_email,
+              record.nda_version,
+              record.nda_text_hash,
+              record.full_legal_name,
+              record.cnic_id_number,
+              record.date_of_birth,
+              record.address,
+              record.city_country,
+              record.place,
+              record.email,
+              record.phone,
+              record.age_confirmed,
+              record.typed_signature,
+              record.signature_image || null,
+              record.scrolled_to_bottom,
+              record.ip_address,
+              record.user_agent,
+              record.signed_at,
+              record.pdf_filename || null,
+            ]
+          );
+          await client.query(
+            `UPDATE users SET nda_signed_version = $1, nda_signed_at = $2 WHERE id = $3`,
+            [record.nda_version, record.signed_at, record.user_id]
+          );
+          await client.query('COMMIT');
+        } catch (pgErr: any) {
+          await client.query('ROLLBACK');
+          if (pgErr?.code === '23505') {
+            const err: any = new Error(`You have already signed NDA version ${payload.nda_version}.`);
+            err.code = 'NDA_ALREADY_SIGNED';
+            throw err;
+          }
+          throw pgErr;
+        } finally {
+          client.release();
+        }
+      }
+
+      this.ndaSignaturesCache.unshift(record);
+      const userIdx = this.usersCache.findIndex((u) => u.id === record.user_id);
+      if (userIdx >= 0) {
+        this.usersCache[userIdx] = {
+          ...this.usersCache[userIdx],
+          nda_signed_version: record.nda_version,
+          nda_signed_at: record.signed_at,
+        };
+      }
+      this.saveAll();
+      return record;
+    });
+  }
+
+  public async getUserNdaSignature(
+    userId: string,
+    version?: string
+  ): Promise<StoredNdaSignature | undefined> {
+    if (this.isPostgres && this.pool) {
+      await this.refreshFromSql();
+    }
+    if (version) {
+      return this.ndaSignaturesCache.find(
+        (s) => s.user_id === userId && s.nda_version === version
+      );
+    }
+    return this.ndaSignaturesCache.find((s) => s.user_id === userId);
+  }
+
+  public async getNdaSignatureById(id: string): Promise<StoredNdaSignature | undefined> {
+    if (this.isPostgres && this.pool) {
+      await this.refreshFromSql();
+    }
+    return this.ndaSignaturesCache.find((s) => s.id === id);
+  }
+
+  public async getAllNdaSignatures(): Promise<StoredNdaSignature[]> {
+    if (this.isPostgres && this.pool) {
+      await this.refreshFromSql();
+    }
+    return [...this.ndaSignaturesCache].sort((a, b) =>
+      (b.signed_at || '').localeCompare(a.signed_at || '')
+    );
   }
 
   // =================== STATISTICS (Zero Mock Data) ===================

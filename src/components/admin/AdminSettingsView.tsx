@@ -23,7 +23,7 @@ interface AdminSettingsViewProps {
 }
 
 export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({ onNavigateToMaintenance }) => {
-  const { resetToDefaults, maintenanceState, toggleMaintenance } = useApp();
+  const { resetToDefaults, maintenanceState, toggleMaintenance, authToken } = useApp();
   const [resetSuccess, setResetSuccess] = useState(false);
 
   // Email Config State
@@ -51,7 +51,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({ onNavigate
 
   // Load existing config on mount
   useEffect(() => {
-    fetch('/api/admin/email-config')
+    const headers: Record<string, string> = {};
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    fetch('/api/admin/email-config', {
+      credentials: 'include',
+      headers,
+    })
       .then((r) => r.json())
       .then((data) => {
         if (data.success && data.config) {
@@ -67,7 +72,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({ onNavigate
       .catch(() => {
         setActiveProviderText('Unavailable');
       });
-  }, []);
+  }, [authToken]);
 
   const handleSaveEmailConfig = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -94,9 +99,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({ onNavigate
         if (resendApiKey.trim()) payload.resendApiKey = resendApiKey.trim();
       }
 
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
       const res = await fetch('/api/admin/email-config', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers,
         body: JSON.stringify(payload),
       });
       const data = await res.json();
@@ -124,9 +132,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({ onNavigate
     setTestResult(null);
 
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
       const res = await fetch('/api/admin/email-test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers,
         body: JSON.stringify({ targetEmail: testEmailAddress.trim() }),
       });
       const data = await res.json();

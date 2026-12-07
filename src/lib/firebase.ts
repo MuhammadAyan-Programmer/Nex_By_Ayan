@@ -1402,3 +1402,61 @@ export async function firebaseCheckEmailVerified(): Promise<boolean> {
     return false;
   }
 }
+
+export interface FirebaseSignInResult {
+  success: boolean;
+  idToken?: string;
+  uid?: string;
+  email?: string;
+  code?: string;
+  message?: string;
+}
+
+/**
+ * Authenticates a user directly with Firebase Authentication and returns an ID token
+ * so the backend can cryptographically verify credentials even if server JSON/DB was reset or out of sync.
+ */
+export async function firebaseSignInAndGetIdToken(
+  email: string,
+  pass: string
+): Promise<FirebaseSignInResult> {
+  const normEmail = email.trim().toLowerCase();
+  const trySignIn = async (candidatePass: string) => {
+    const cred = await signInWithEmailAndPassword(auth, normEmail, candidatePass);
+    const idToken = await cred.user.getIdToken(true);
+    return {
+      success: true as const,
+      idToken,
+      uid: cred.user.uid,
+      email: cred.user.email || normEmail,
+    };
+  };
+
+  try {
+    return await trySignIn(pass);
+  } catch (err: any) {
+    const code = err?.code as string | undefined;
+    const trimmed = pass.trim();
+    if (
+      trimmed !== pass &&
+      trimmed.length > 0 &&
+      (code === 'auth/invalid-credential' || code === 'auth/wrong-password')
+    ) {
+      try {
+        return await trySignIn(trimmed);
+      } catch (retryErr: any) {
+        return {
+          success: false,
+          code: retryErr?.code,
+          message: retryErr?.message,
+        };
+      }
+    }
+    return {
+      success: false,
+      code,
+      message: err?.message,
+    };
+  }
+}
+

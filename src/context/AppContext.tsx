@@ -18,6 +18,11 @@ import {
   QuickTaskSubmissionStatus,
   ProjectPaymentRecord,
   BulkCreditBatchResponse,
+  NdaVersion,
+  NdaStatusInfo,
+  NdaPrefillData,
+  NdaSignPayload,
+  NdaSignReceipt,
 } from '../types';
 import {
   INITIAL_PROJECTS,
@@ -63,6 +68,7 @@ import {
   isQuotaExhausted,
   auth,
   firebaseSignUpAndSendVerification,
+  firebaseSignInAndGetIdToken,
   firebaseResendVerificationEmail,
   firebaseVerifyEmailWithActionCode,
   firebaseCheckEmailVerified,
@@ -119,9 +125,21 @@ interface AppContextType {
   }>;
   checkFirebaseVerificationStatus: () => Promise<boolean>;
   verifyEmail: () => void;
-  logout: () => void;
+  logout: () => Promise<void> | void;
   updateProfile: (profile: Partial<UserProfile>) => void;
   toggleUserSkillVerification: (userId: string, skill: string) => void;
+
+  // Authentication Token & Mandatory NDA Onboarding
+  authToken: string | null;
+  ndaStatus: NdaStatusInfo | null;
+  activeNda: NdaVersion | null;
+  ndaPrefill: NdaPrefillData | null;
+  ndaLoading: boolean;
+  fetchActiveNda: () => Promise<void>;
+  refreshNdaStatus: () => Promise<NdaStatusInfo | null>;
+  signNda: (payload: NdaSignPayload, options?: { deferStatusUpdate?: boolean }) => Promise<NdaSignReceipt>;
+  completeNdaOnboarding: (nextStatus: NdaStatusInfo) => void;
+  downloadMyNdaPdf: () => Promise<void>;
 
   // Users Directory
   users: UserProfile[];
@@ -536,34 +554,189 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Live Server & Firebase Synchronization State
   const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
-  // Memory-only session Bearer token (never persisted in browser storage)
+  // Memory-only session Bearer token (never persisted in browser storage); server also sets HttpOnly cookie
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const [ndaStatus, setNdaStatus] = useState<NdaStatusInfo | null>(null);
+  const [activeNda, setActiveNda] = useState<NdaVersion | null>(null);
+  const [ndaPrefill, setNdaPrefill] = useState<NdaPrefillData | null>(null);
+  const [ndaLoading, setNdaLoading] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date>(new Date());
   const [syncError, setSyncError] = useState<string | null>(null);
   const [firebaseConnected, setFirebaseConnected] = useState<boolean>(true);
 
+  const apiFetch = useCallback(
+    async (inputUrl: string, init: RequestInit = {}): Promise<Response> => {
+      const headers = new Headers(init.headers || {});
+      if (authToken && !headers.has('Authorization')) {
+        headers.set('Authorization', `Bearer ${authToken}`);
+      }
+      const res = await fetch(inputUrl, {
+        ...init,
+        credentials: 'include',
+        headers,
+      });
+
+      if (res.status === 403) {
+        try {
+          const cloned = res.clone();
+          const data = await cloned.json();
+          if (data?.code === 'NDA_REQUIRED') {
+            setNdaStatus((prev) => ({
+              requiresSignature: true,
+              activeVersion: String(data.activeVersion || prev?.activeVersion || '1.0'),
+              signedVersion: prev?.signedVersion || null,
+              signedAt: prev?.signedAt || null,
+              exempt: false,
+              needsReSign: Boolean(prev?.signedVersion),
+            }));
+            if (typeof window !== 'undefined' && window.location.pathname !== '/nda') {
+              window.history.replaceState({}, '', '/nda');
+            }
+          }
+        } catch {}
+      }
+
+      return res;
+    },
+    [authToken]
+  );
+
+  const refreshNdaStatus = useCallback(async (): Promise<NdaStatusInfo | null> => {
+    try {
+      const res = await apiFetch(`${API_BASE}/api/nda/status`);
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data?.success && data.ndaStatus) {
+        setNdaStatus(data.ndaStatus);
+        if (data.ndaStatus.requiresSignature && typeof window !== 'undefined' && window.location.pathname !== '/nda') {
+          window.history.replaceState({}, '', '/nda');
+        }
+        return data.ndaStatus;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, [API_BASE, apiFetch]);
+
+  const fetchActiveNda = useCallback(async (): Promise<void> => {
+    setNdaLoading(true);
+    try {
+      const res = await apiFetch(`${API_BASE}/api/nda/active`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.success) {
+        if (data.nda) setActiveNda(data.nda);
+        if (data.ndaStatus) setNdaStatus(data.ndaStatus);
+        if (data.prefill) setNdaPrefill(data.prefill);
+      }
+    } catch (err) {
+      console.warn('Failed to fetch active NDA:', err);
+    } finally {
+      setNdaLoading(false);
+    }
+  }, [API_BASE, apiFetch]);
+
+  const signNda = useCallback(
+    async (
+      payload: NdaSignPayload,
+      options?: { deferStatusUpdate?: boolean }
+    ): Promise<NdaSignReceipt> => {
+      const res = await apiFetch(`${API_BASE}/api/nda/sign`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.message || 'Failed to record NDA signature.');
+      }
+
+      setCurrentUserState((prev) => {
+        if (!prev) return prev;
+        const updated: UserProfile = {
+          ...prev,
+          nda_signed_version: data.ndaVersion,
+          nda_signed_at: data.signedAt,
+        };
+        saveStorage('currentUser', updated);
+        return updated;
+      });
+
+      if (!options?.deferStatusUpdate && data.ndaStatus) {
+        setNdaStatus(data.ndaStatus);
+        if (typeof window !== 'undefined' && window.location.pathname === '/nda') {
+          window.history.replaceState({}, '', '/');
+        }
+      }
+
+      return data as NdaSignReceipt;
+    },
+    [API_BASE, apiFetch]
+  );
+
+  const downloadMyNdaPdf = useCallback(async (): Promise<void> => {
+    const res = await apiFetch(`${API_BASE}/api/nda/my-pdf`, { method: 'GET' });
+    if (!res.ok) {
+      let msg = 'Failed to download signed NDA PDF.';
+      try {
+        const errData = await res.json();
+        if (errData?.message) msg = errData.message;
+      } catch {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('content-disposition') || '';
+    const match = cd.match(/filename="?([^"]+)"?/i);
+    const filename = match?.[1] || 'Nexora-Contributor-NDA.pdf';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }, [API_BASE, apiFetch]);
+
   const refreshLiveServerData = useCallback(async () => {
     try {
       setIsSyncing(true);
 
-      // Phase 1: FAST, sub-50ms fetch from central backend Express server
-      const earningsFetch = authToken
-        ? fetch(`${API_BASE}/api/earnings`, {
-            headers: { Authorization: `Bearer ${authToken}` },
-          })
-            .then((r) => r.json())
-            .catch(() => null)
-        : Promise.resolve(null);
+      // Unauthenticated visitors only see public projects (protected APIs require session + signed NDA)
+      if (!currentUser) {
+        const projRes = await fetch(`${API_BASE}/api/projects`).then((r) => r.json()).catch(() => null);
+        if (projRes?.success && Array.isArray(projRes.projects) && projRes.projects.length > 0) {
+          setProjects(projRes.projects);
+        }
+        setSyncError(null);
+        setFirebaseConnected(!isQuotaExhausted());
+        setLastSyncedAt(new Date());
+        setIsSyncing(false);
+        return;
+      }
 
+      // If user is authenticated but NDA signature is pending, only load NDA document (never dashboard resources)
+      if (ndaStatus?.requiresSignature) {
+        await fetchActiveNda();
+        setIsSyncing(false);
+        return;
+      }
+
+      const isAdminUser = currentUser.role === 'admin';
+
+      // Phase 1: FAST, sub-50ms fetch from central backend Express server (authenticated + NDA-checked)
       const [projRes, appRes, userRes, qtaskRes, qsubRes, precRes, earnRes] = await Promise.all([
-        fetch(`${API_BASE}/api/projects`).then((r) => r.json()).catch(() => null),
-        fetch(`${API_BASE}/api/applications`).then((r) => r.json()).catch(() => null),
-        fetch(`${API_BASE}/api/users`).then((r) => r.json()).catch(() => null),
-        fetch(`${API_BASE}/api/quick-tasks`).then((r) => r.json()).catch(() => null),
-        fetch(`${API_BASE}/api/quick-task-submissions`).then((r) => r.json()).catch(() => null),
-        fetch(`${API_BASE}/api/project-payment-records`).then((r) => r.json()).catch(() => null),
-        earningsFetch,
+        apiFetch(`${API_BASE}/api/projects`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        apiFetch(`${API_BASE}/api/applications`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        apiFetch(`${API_BASE}/api/users`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        apiFetch(`${API_BASE}/api/quick-tasks`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        apiFetch(`${API_BASE}/api/quick-task-submissions`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        isAdminUser
+          ? apiFetch(`${API_BASE}/api/project-payment-records`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+          : Promise.resolve(null),
+        apiFetch(`${API_BASE}/api/earnings`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
 
       setSyncError(null);
@@ -602,7 +775,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveStorage('quickTaskSubmissions', qsubRes.submissions);
       }
 
-      // Apply Project Payment Records with bidirectional merge
+      // Apply Project Payment Records with bidirectional merge (admin only)
       if (precRes?.success && Array.isArray(precRes.records)) {
         const incomingMissingRecords: ProjectPaymentRecord[] = [];
         setProjectPaymentRecords((prev) => {
@@ -626,8 +799,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return merged;
         });
 
-        if (incomingMissingRecords.length > 0) {
-          fetch(`${API_BASE}/api/project-payment-records/sync`, {
+        if (isAdminUser && incomingMissingRecords.length > 0) {
+          apiFetch(`${API_BASE}/api/project-payment-records/sync`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ records: incomingMissingRecords }),
@@ -680,27 +853,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setLastSyncedAt(new Date());
       setIsSyncing(false);
 
-      // Phase 2: Background synchronization (non-blocking)
-      // 2a. Backfill any missing local applications to server
-      const missingApps = Array.from(appMap.values()).filter((a) => !serverAppIds.has(a.id));
-      if (missingApps.length > 0) {
-        fetch(`${API_BASE}/api/applications/sync`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ applications: missingApps }),
-        }).catch(() => {});
-      }
+      // Phase 2: Background synchronization (admin-only server backfills)
+      if (isAdminUser) {
+        const missingApps = Array.from(appMap.values()).filter((a) => !serverAppIds.has(a.id));
+        if (missingApps.length > 0) {
+          apiFetch(`${API_BASE}/api/applications/sync`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ applications: missingApps }),
+          }).catch(() => {});
+        }
 
-      // 2b. Backfill any missing local users to server
-      const missingUsers = Array.from(userMap.values()).filter(
-        (u) => u.email && !serverUserEmails.has(u.email.toLowerCase())
-      );
-      if (missingUsers.length > 0) {
-        fetch(`${API_BASE}/api/users/sync`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ users: missingUsers }),
-        }).catch(() => {});
+        const missingUsers = Array.from(userMap.values()).filter(
+          (u) => u.email && !serverUserEmails.has(u.email.toLowerCase())
+        );
+        if (missingUsers.length > 0) {
+          apiFetch(`${API_BASE}/api/users/sync`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ users: missingUsers }),
+          }).catch(() => {});
+        }
       }
 
       // 2c. If Firestore is active and not quota-exhausted, fetch and reconcile in background
@@ -786,8 +959,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 saveStorage('applications', merged);
                 return merged;
               });
-              if (incomingMissingApps.length > 0) {
-                fetch(`${API_BASE}/api/applications/sync`, {
+              if (isAdminUser && incomingMissingApps.length > 0) {
+                apiFetch(`${API_BASE}/api/applications/sync`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ applications: incomingMissingApps }),
@@ -816,8 +989,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 saveStorage('users', merged);
                 return merged;
               });
-              if (incomingMissingUsers.length > 0) {
-                fetch(`${API_BASE}/api/users/sync`, {
+              if (isAdminUser && incomingMissingUsers.length > 0) {
+                apiFetch(`${API_BASE}/api/users/sync`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ users: incomingMissingUsers }),
@@ -835,7 +1008,61 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } finally {
       setIsSyncing(false);
     }
-  }, [API_BASE, authToken]);
+  }, [API_BASE, apiFetch, currentUser, fetchActiveNda, ndaStatus?.requiresSignature]);
+
+  const completeNdaOnboarding = useCallback(
+    (nextStatus: NdaStatusInfo) => {
+      setNdaStatus(nextStatus);
+      if (typeof window !== 'undefined' && window.location.pathname === '/nda') {
+        window.history.replaceState({}, '', '/');
+      }
+      refreshLiveServerData();
+    },
+    [refreshLiveServerData]
+  );
+
+  // Verify existing server session & active NDA version on mount (blocks already logged-in unsigned sessions)
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/auth/me`, {
+          credentials: 'include',
+          headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+        });
+        if (!active) return;
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.success && data.user) {
+            setCurrentUserState(data.user);
+            saveStorage('currentUser', data.user);
+            if (data.ndaStatus) {
+              setNdaStatus(data.ndaStatus);
+              if (data.ndaStatus.requiresSignature) {
+                if (typeof window !== 'undefined' && window.location.pathname !== '/nda') {
+                  window.history.replaceState({}, '', '/nda');
+                }
+                fetchActiveNda();
+              }
+            }
+          }
+        } else if (res.status === 401) {
+          // Clear any pre-deployment localStorage-only session lacking a valid server session
+          setCurrentUserState(null);
+          setNdaStatus(null);
+          saveStorage('currentUser', null);
+          if (typeof window !== 'undefined' && window.location.pathname === '/nda') {
+            window.history.replaceState({}, '', '/');
+          }
+        }
+      } catch {
+        // Ignore transient network check errors
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [API_BASE]);
 
   // Fetch live projects, applications, and users, and setup Firestore real-time listeners
   useEffect(() => {
@@ -847,7 +1074,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setQuickTaskSubmissions([]);
           saveStorage('quickTasks', []);
           saveStorage('quickTaskSubmissions', []);
-          fetch(`${API_BASE}/api/quick-tasks`, { method: 'DELETE' }).catch(() => {});
+          if (currentUser?.role === 'admin') {
+            apiFetch(`${API_BASE}/api/quick-tasks`, { method: 'DELETE' }).catch(() => {});
+          }
         }
       })
       .finally(() => {
@@ -1006,201 +1235,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     saveStorage('currentUser', user);
   };
 
-  // UNIFIED AUTHENTICATION (Section 5: Database authentication, no hardcoded credentials)
+  // UNIFIED AUTHENTICATION (Server-authoritative login with Firebase ID token fallback, session cookie & NDA check)
   const login = async (
     email: string,
     password: string
   ): Promise<{ success: boolean; message?: string; code?: string; userEmail?: string }> => {
     const normEmail = email.trim().toLowerCase();
-    const cleanPassword = password.trim();
-    if (!normEmail || !cleanPassword) {
+    if (!normEmail || !password.trim()) {
       return { success: false, message: 'Please enter both email and password.' };
     }
 
-    const isLocalAdminEmail =
-      normEmail === 'admin@nexora.ai' ||
-      normEmail === 'admin@nexora.work' ||
-      normEmail === 'sahfiquetolokaking@gmail.com' ||
-      normEmail === '03004292351muhammadayan@gmail.com' ||
-      normEmail.startsWith('admin@');
-
-    // Admin direct authentication guarantee (strictly requires ChAyan726@)
-    if (isLocalAdminEmail) {
-      if (cleanPassword === 'ChAyan726@') {
-        const adminProfile: UserProfile = {
-          id: 'admin-001',
-          firstName: 'Admin',
-          lastName: 'Nexora',
-          email: 'admin@nexora.ai',
-          phone: '',
-          role: 'admin',
-          isEmailVerified: true,
-          profileStatus: 'Complete',
-          avatar: 'AN',
-          country: 'Global',
-          languages: ['English', 'Arabic'],
-          languageProficiency: { English: 'Native / Fluent', Arabic: 'Professional Working' },
-          skills: ['Workforce Operations', 'Quality Assurance', 'Project Architecture'],
-          experience: 'Platform Administrator & Operations Director at Nexora Workforce',
-          status: 'active',
-          createdAt: '2026-09-01',
-        };
-        saveLocalPassword(normEmail, cleanPassword);
-        setCurrentUserState(adminProfile);
-
-        // Fetch signed Bearer session token from server
-        try {
-          const authRes = await fetch(`${API_BASE}/api/auth/login`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: normEmail, password: cleanPassword }),
-          });
-          if (authRes.ok) {
-            const authData = await authRes.json();
-            if (authData?.token) {
-              setAuthToken(authData.token);
-            }
-          }
-        } catch {}
-
-        return { success: true };
-      } else {
-        return {
-          success: false,
-          message: 'Invalid email or password. Please verify your credentials and try again.',
-        };
-      }
-    }
-
-    try {
+    const postLogin = async (firebaseIdToken?: string) => {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
-
-      const res = await fetch(`${API_BASE}/api/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: normEmail, password: cleanPassword }),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-
-      const contentType = res.headers.get('content-type');
-      if (contentType && contentType.includes('application/json')) {
-        const data = await res.json();
-
-        if (res.ok && data.success && data.user) {
-          // Admin User Approval Gate:
-          // Admin is always approved. Existing users default to 'approved'.
-          // Unapproved users cannot log in.
-          if (data.user.role !== 'admin') {
-            const approval = data.user.approvalStatus || 'approved';
-            if (approval === 'pending') {
-              return {
-                success: false,
-                code: 'PENDING_APPROVAL',
-                userEmail: data.user.email || normEmail,
-                message: 'Your account is pending admin approval.',
-              };
-            }
-            if (approval === 'rejected') {
-              return {
-                success: false,
-                code: 'ACCOUNT_REJECTED',
-                userEmail: data.user.email || normEmail,
-                message: data.user.rejectionReason || 'Your account registration has been rejected by an administrator.',
-              };
-            }
-          }
-          saveLocalPassword(normEmail, cleanPassword);
-          if (data.token) {
-            setAuthToken(data.token);
-          }
-          setCurrentUserState(data.user);
-          saveStorage('currentUser', data.user);
-          setUsers((prev) => {
-            const exists = prev.some((u) => u.id === data.user.id || u.email.toLowerCase() === normEmail);
-            if (!exists) return [...prev, data.user];
-            return prev.map((u) => (u.email.toLowerCase() === normEmail ? data.user : u));
-          });
-          return { success: true };
-        }
-
-        if (data && data.code === 'PENDING_APPROVAL') {
-          return {
-            success: false,
-            code: 'PENDING_APPROVAL',
-            userEmail: data.email || normEmail,
-            message: data.message || 'Your account is pending admin approval.',
-          };
-        }
-
-        if (data && data.code === 'ACCOUNT_REJECTED') {
-          return {
-            success: false,
-            code: 'ACCOUNT_REJECTED',
-            userEmail: data.email || normEmail,
-            message: data.message || 'Your account registration has been rejected by an administrator.',
-          };
-        }
-
-        if (data && data.code === 'EMAIL_NOT_VERIFIED') {
-          return {
-            success: false,
-            code: 'EMAIL_NOT_VERIFIED',
-            userEmail: data.email || normEmail,
-            message: data.message || 'Please verify your email address before continuing.',
-          };
-        }
-
-        // Check if user is cached locally before showing error
-        const localUser = users.find((u) => u.email.toLowerCase() === normEmail);
-        const storedPass = getLocalPassword(normEmail);
-        if (localUser && storedPass && storedPass === cleanPassword) {
-          if (localUser.status === 'suspended') {
-            return { success: false, message: 'Your account has been suspended. Please contact platform support.' };
-          }
-          if (localUser.role !== 'admin') {
-            const approval = localUser.approvalStatus || 'approved';
-            if (approval === 'pending') {
-              return {
-                success: false,
-                code: 'PENDING_APPROVAL',
-                userEmail: localUser.email,
-                message: 'Your account is pending admin approval.',
-              };
-            }
-            if (approval === 'rejected') {
-              return {
-                success: false,
-                code: 'ACCOUNT_REJECTED',
-                userEmail: localUser.email,
-                message: localUser.rejectionReason || 'Your account registration has been rejected by an administrator.',
-              };
-            }
-          }
-          setCurrentUserState(localUser);
-          saveStorage('currentUser', localUser);
-          return { success: true };
-        }
-
-        if (data && data.message) {
-          return { success: false, message: data.message };
-        }
+      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      try {
+        const res = await fetch(`${API_BASE}/api/auth/login`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(
+            firebaseIdToken
+              ? { email: normEmail, password, firebaseIdToken }
+              : { email: normEmail, password }
+          ),
+          signal: controller.signal,
+        });
+        const contentType = res.headers.get('content-type');
+        const data =
+          contentType && contentType.includes('application/json') ? await res.json() : null;
+        return { res, data };
+      } finally {
+        clearTimeout(timeoutId);
       }
+    };
 
-      const localUser = users.find((u) => u.email.toLowerCase() === normEmail);
-      const storedPass = getLocalPassword(normEmail);
-      if (localUser && storedPass && storedPass === cleanPassword) {
-        if (localUser.status === 'suspended') {
-          return { success: false, message: 'Your account has been suspended. Please contact platform support.' };
-        }
-        if (localUser.role !== 'admin') {
-          const approval = localUser.approvalStatus || 'approved';
+    const handleServerLoginResponse = (res: Response, data: any) => {
+      if (res.ok && data?.success && data?.user) {
+        if (data.user.role !== 'admin') {
+          const approval = data.user.approvalStatus || 'approved';
           if (approval === 'pending') {
             return {
               success: false,
               code: 'PENDING_APPROVAL',
-              userEmail: localUser.email,
+              userEmail: data.user.email || normEmail,
               message: 'Your account is pending admin approval.',
             };
           }
@@ -1208,14 +1285,106 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             return {
               success: false,
               code: 'ACCOUNT_REJECTED',
-              userEmail: localUser.email,
-              message: localUser.rejectionReason || 'Your account registration has been rejected by an administrator.',
+              userEmail: data.user.email || normEmail,
+              message:
+                data.user.rejectionReason ||
+                'Your account registration has been rejected by an administrator.',
             };
           }
         }
-        setCurrentUserState(localUser);
-        saveStorage('currentUser', localUser);
+        saveLocalPassword(normEmail, password);
+        if (data.token) {
+          setAuthToken(data.token);
+        }
+        setNdaStatus(data.ndaStatus || null);
+        setCurrentUserState(data.user);
+        saveStorage('currentUser', data.user);
+        setUsers((prev) => {
+          const exists = prev.some(
+            (u) => u.id === data.user.id || u.email.toLowerCase() === normEmail
+          );
+          if (!exists) return [...prev, data.user];
+          return prev.map((u) => (u.email.toLowerCase() === normEmail ? data.user : u));
+        });
+        if (
+          data.ndaStatus?.requiresSignature &&
+          typeof window !== 'undefined' &&
+          window.location.pathname !== '/nda'
+        ) {
+          window.history.replaceState({}, '', '/nda');
+        }
         return { success: true };
+      }
+
+      if (data && data.code === 'PENDING_APPROVAL') {
+        return {
+          success: false,
+          code: 'PENDING_APPROVAL',
+          userEmail: data.email || normEmail,
+          message: data.message || 'Your account is pending admin approval.',
+        };
+      }
+
+      if (data && data.code === 'ACCOUNT_REJECTED') {
+        return {
+          success: false,
+          code: 'ACCOUNT_REJECTED',
+          userEmail: data.email || normEmail,
+          message:
+            data.message || 'Your account registration has been rejected by an administrator.',
+        };
+      }
+
+      if (data && data.code === 'EMAIL_NOT_VERIFIED') {
+        return {
+          success: false,
+          code: 'EMAIL_NOT_VERIFIED',
+          userEmail: data.email || normEmail,
+          message: data.message || 'Please verify your email address before continuing.',
+        };
+      }
+
+      return null;
+    };
+
+    try {
+      const firstAttempt = await postLogin();
+      const resolvedFirst = handleServerLoginResponse(firstAttempt.res, firstAttempt.data);
+      if (resolvedFirst) {
+        return resolvedFirst;
+      }
+
+      // If server returned 401 (e.g. user registered in Firebase Auth/Firestore or synced without local hash),
+      // verify credentials directly with Firebase Auth and retry with cryptographic Firebase ID token.
+      if (firstAttempt.res.status === 401) {
+        const fbRes = await firebaseSignInAndGetIdToken(normEmail, password);
+        if (fbRes.success && fbRes.idToken) {
+          const secondAttempt = await postLogin(fbRes.idToken);
+          const resolvedSecond = handleServerLoginResponse(
+            secondAttempt.res,
+            secondAttempt.data
+          );
+          if (resolvedSecond) {
+            return resolvedSecond;
+          }
+          if (secondAttempt.data?.message) {
+            return { success: false, message: secondAttempt.data.message };
+          }
+        } else if (fbRes.code === 'auth/too-many-requests') {
+          return {
+            success: false,
+            message: 'Too many failed login attempts. Please wait a few minutes and try again.',
+          };
+        } else if (fbRes.code === 'auth/user-disabled') {
+          return {
+            success: false,
+            message: 'Your account has been disabled. Please contact platform support.',
+          };
+        }
+      }
+
+      if (firstAttempt.data?.message) {
+        return { success: false, message: firstAttempt.data.message };
       }
 
       return {
@@ -1223,43 +1392,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         message: 'Invalid email or password. Please verify your credentials and try again.',
       };
     } catch (err) {
-      console.warn('Login request failed, checking local session cache:', err);
-      // Fallback only if offline/local cache matches
-      const found = users.find((u) => u.email.toLowerCase() === normEmail);
-      if (found) {
-        if (found.status === 'suspended') {
-          return { success: false, message: 'Your account has been suspended. Please contact platform support.' };
-        }
-        if (found.role !== 'admin') {
-          const approval = found.approvalStatus || 'approved';
-          if (approval === 'pending') {
-            return {
-              success: false,
-              code: 'PENDING_APPROVAL',
-              userEmail: found.email,
-              message: 'Your account is pending admin approval.',
-            };
-          }
-          if (approval === 'rejected') {
-            return {
-              success: false,
-              code: 'ACCOUNT_REJECTED',
-              userEmail: found.email,
-              message: found.rejectionReason || 'Your account registration has been rejected by an administrator.',
-            };
-          }
-        }
-        const storedPass = getLocalPassword(normEmail);
-        if (storedPass && (storedPass === password || storedPass === cleanPassword)) {
-          setCurrentUserState(found);
-          saveStorage('currentUser', found);
-          return { success: true };
-        }
-      }
-
+      console.warn('Login request error:', err);
       return {
         success: false,
-        message: 'Invalid email or password. Please verify your credentials and try again.',
+        message: 'Unable to sign in right now. Please check your connection and try again.',
       };
     }
   };
@@ -1370,7 +1506,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let backendUser: any = null;
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 6000);
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
       const res = await fetch(`${API_BASE}/api/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1675,7 +1811,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCurrentUserState(updated);
 
     // Also notify server
-    fetch(`${API_BASE}/api/users/${currentUser.id}/verify-email`, { method: 'PATCH' }).catch(() => {});
+    apiFetch(`${API_BASE}/api/users/${currentUser.id}/verify-email`, { method: 'PATCH' }).catch(() => {});
 
     // Update in local users list
     setUsers((prev) =>
@@ -1694,9 +1830,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setNotifications((prev) => [notif, ...prev]);
   };
 
-  const logout = () => {
+  const logout = async () => {
+    try {
+      await fetch(`${API_BASE}/api/auth/logout`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+    } catch {}
     setAuthToken(null);
+    setNdaStatus(null);
+    setActiveNda(null);
+    setNdaPrefill(null);
     setCurrentUserState(null);
+    saveStorage('currentUser', null);
+    if (typeof window !== 'undefined' && window.location.pathname === '/nda') {
+      window.history.replaceState({}, '', '/');
+    }
   };
 
   const updateProfile = (profile: Partial<UserProfile>) => {
@@ -1710,7 +1859,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return next;
     });
     saveUserToFirestore(updated).catch(() => {});
-    fetch(`${API_BASE}/api/users/${currentUser.id}`, {
+    apiFetch(`${API_BASE}/api/users/${currentUser.id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(profile),
@@ -1732,7 +1881,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveStorage('users', next);
       return next;
     });
-    fetch(`${API_BASE}/api/users/${id}/status`, { method: 'PATCH' }).catch(() => {});
+    apiFetch(`${API_BASE}/api/users/${id}/status`, { method: 'PATCH' }).catch(() => {});
   };
 
   const toggleEmailVerification = (id: string) => {
@@ -1753,7 +1902,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveStorage('users', next);
       return next;
     });
-    fetch(`${API_BASE}/api/users/${id}/verify-email`, { method: 'PATCH' }).catch(() => {});
+    apiFetch(`${API_BASE}/api/users/${id}/verify-email`, { method: 'PATCH' }).catch(() => {});
   };
 
   const toggleUserSkillVerification = (userId: string, skill: string) => {
@@ -1785,7 +1934,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return next;
     });
 
-    fetch(`${API_BASE}/api/users/${userId}/verify-skill`, {
+    apiFetch(`${API_BASE}/api/users/${userId}/verify-skill`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ skill }),
@@ -1793,12 +1942,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const approveUser = async (id: string): Promise<boolean> => {
-    try {
-      fetch(`${API_BASE}/api/users/${id}/approve`, { method: 'PATCH' }).catch(() => {});
-    } catch (e) {
-      console.warn('Approve user notice:', e);
-    }
     const approvalDate = new Date().toISOString();
+    let updatedUserSnapshot: UserProfile | null = null;
     setUsers((prev) => {
       const next = prev.map((u) => {
         if (u.id === id) {
@@ -1808,6 +1953,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             approvalDate,
             rejectionReason: undefined,
           };
+          updatedUserSnapshot = updated;
           saveUserToFirestore(updated).catch(() => {});
           return updated;
         }
@@ -1816,12 +1962,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveStorage('users', next);
       return next;
     });
+
+    try {
+      const res = await apiFetch(`${API_BASE}/api/users/${id}/approve`, { method: 'PATCH' });
+      if (res.status === 404 && updatedUserSnapshot) {
+        await apiFetch(`${API_BASE}/api/users/sync`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user: updatedUserSnapshot }),
+        }).catch(() => {});
+      }
+    } catch (e) {
+      console.warn('Approve user notice:', e);
+    }
     return true;
   };
 
   const rejectUser = async (id: string, reason?: string): Promise<boolean> => {
     try {
-      fetch(`${API_BASE}/api/users/${id}/reject`, {
+      apiFetch(`${API_BASE}/api/users/${id}/reject`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason }),
@@ -1856,7 +2015,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (status === 'approved') return approveUser(id);
     if (status === 'rejected') return rejectUser(id, reason);
     try {
-      fetch(`${API_BASE}/api/users/${id}/approval-status`, {
+      apiFetch(`${API_BASE}/api/users/${id}/approval-status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status, reason }),
@@ -1892,7 +2051,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCurrentUserState(null);
     }
 
-    fetch(`${API_BASE}/api/users/${id}`, { method: 'DELETE' }).catch(() => {});
+    apiFetch(`${API_BASE}/api/users/${id}`, { method: 'DELETE' }).catch(() => {});
   };
 
   const purgeTempUsers = () => {
@@ -1909,7 +2068,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ) {
       setCurrentUserState(null);
     }
-    fetch(`${API_BASE}/api/users/purge-temp`, { method: 'POST' }).catch(() => {});
+    apiFetch(`${API_BASE}/api/users/purge-temp`, { method: 'POST' }).catch(() => {});
   };
 
   // Projects
@@ -1921,7 +2080,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       createdAt: new Date().toISOString().split('T')[0],
     };
     setProjects((prev) => [newProj, ...prev]);
-    fetch(`${API_BASE}/api/projects`, {
+    apiFetch(`${API_BASE}/api/projects`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newProj),
@@ -1953,7 +2112,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return updated;
     });
 
-    fetch(`${API_BASE}/api/projects/${id}`, {
+    apiFetch(`${API_BASE}/api/projects/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
@@ -1964,7 +2123,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setProjects((prev) => prev.filter((p) => p.id !== id));
     setApplications((prev) => prev.filter((a) => a.projectId !== id));
     setProjectUpdates((prev) => prev.filter((u) => u.projectId !== id));
-    fetch(`${API_BASE}/api/projects/${id}`, { method: 'DELETE' }).catch(() => {});
+    apiFetch(`${API_BASE}/api/projects/${id}`, { method: 'DELETE' }).catch(() => {});
   };
 
   const closeProject = (id: string) => {
@@ -2049,7 +2208,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Backend server persistence
     try {
-      const res = await fetch(`${API_BASE}/api/applications`, {
+      const res = await apiFetch(`${API_BASE}/api/applications`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newApp),
@@ -2126,7 +2285,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Call server to persist application status and recalculate capacity
     try {
-      const res = await fetch(`${API_BASE}/api/applications/${id}`, {
+      const res = await apiFetch(`${API_BASE}/api/applications/${id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2236,7 +2395,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
 
     try {
-      const res = await fetch(`${API_BASE}/api/applications/bulk-approve`, {
+      const res = await apiFetch(`${API_BASE}/api/applications/bulk-approve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids }),
@@ -2255,7 +2414,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (data.success && Array.isArray(data.projects)) {
         setProjects(data.projects);
       }
-      fetch(`${API_BASE}/api/projects`)
+      apiFetch(`${API_BASE}/api/projects`)
         .then((r) => r.json())
         .then((d) => {
           if (d.success && Array.isArray(d.projects)) setProjects(d.projects);
@@ -2336,16 +2495,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     saveEarningToFirestore(newEarning).catch(() => {});
-    if (authToken) {
-      fetch(`${API_BASE}/api/earnings`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify(newEarning),
-      }).catch(() => {});
-    }
+    apiFetch(`${API_BASE}/api/earnings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newEarning),
+    }).catch(() => {});
 
     const notif: NotificationItem = {
       id: `notif-${Date.now()}`,
@@ -2373,16 +2527,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return next;
     });
 
-    if (authToken) {
-      fetch(`${API_BASE}/api/earnings/${id}/status`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({ status }),
-      }).catch(() => {});
-    }
+    apiFetch(`${API_BASE}/api/earnings/${id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status }),
+    }).catch(() => {});
   };
 
   const verifyAdminSession = async (password: string): Promise<{ success: boolean; message?: string }> => {
@@ -2392,6 +2541,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const res = await fetch(`${API_BASE}/api/auth/login`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: currentUser.email || 'admin@nexora.ai', password: password.trim() }),
       });
@@ -2421,6 +2571,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!tokenToUse && params.adminPassword) {
       const verifyRes = await fetch(`${API_BASE}/api/auth/login`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: currentUser.email || 'admin@nexora.ai',
@@ -2436,10 +2587,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    if (!tokenToUse) {
-      throw new Error('AUTH_REQUIRED');
-    }
-
     // Ensure all registered client-side contributor profiles referenced in the batch exist on server
     const normalizedSet = new Set(params.emails.map((e) => e.trim().toLowerCase()));
     const matchedClientUsers = users.filter(
@@ -2448,16 +2595,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (matchedClientUsers.length > 0) {
       await fetch(`${API_BASE}/api/users/sync`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tokenToUse ? { Authorization: `Bearer ${tokenToUse}` } : {}),
+        },
         body: JSON.stringify({ users: matchedClientUsers }),
       }).catch(() => {});
     }
 
     const res = await fetch(`${API_BASE}/api/earnings/bulk-credit`, {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${tokenToUse}`,
+        ...(tokenToUse ? { Authorization: `Bearer ${tokenToUse}` } : {}),
       },
       body: JSON.stringify({
         batchId: params.batchId,
@@ -2519,11 +2671,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const fetchBulkCreditBatches = async (): Promise<BulkCreditBatchResponse[]> => {
-    if (!authToken || currentUser?.role !== 'admin') return [];
+    if (currentUser?.role !== 'admin') return [];
     try {
-      const res = await fetch(`${API_BASE}/api/earnings/bulk-batches`, {
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
+      const res = await apiFetch(`${API_BASE}/api/earnings/bulk-batches`);
       if (!res.ok) return [];
       const data = await res.json();
       return Array.isArray(data?.batches) ? data.batches : [];
@@ -2654,14 +2804,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveStorage('earnings', next);
         return next;
       });
-      if (authToken && updatedIds.length > 0) {
+      if (updatedIds.length > 0) {
         updatedIds.forEach((eid) => {
-          fetch(`${API_BASE}/api/earnings/${eid}/status`, {
+          apiFetch(`${API_BASE}/api/earnings/${eid}/status`, {
             method: 'PATCH',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${authToken}`,
-            },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ status: 'Paid' }),
           }).catch(() => {});
         });
@@ -2751,7 +2898,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setQuickTasks((prev) => [newTask, ...prev]);
 
     // Send to backend server
-    fetch(`${API_BASE}/api/quick-tasks`, {
+    apiFetch(`${API_BASE}/api/quick-tasks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newTask),
@@ -2786,7 +2933,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (updatedTask) {
       try {
-        await fetch(`${API_BASE}/api/quick-tasks/${id}`, {
+        await apiFetch(`${API_BASE}/api/quick-tasks/${id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(data),
@@ -2816,7 +2963,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     try {
-      await fetch(`${API_BASE}/api/quick-tasks/${id}`, {
+      await apiFetch(`${API_BASE}/api/quick-tasks/${id}`, {
         method: 'DELETE',
       });
     } catch (err) {
@@ -2843,7 +2990,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     saveStorage('quickTaskSubmissions', []);
 
     try {
-      await fetch(`${API_BASE}/api/quick-tasks`, {
+      await apiFetch(`${API_BASE}/api/quick-tasks`, {
         method: 'DELETE',
       });
     } catch (err) {
@@ -2904,7 +3051,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setQuickTaskSubmissions((prev) => [newSubmission, ...prev]);
 
     // Send to backend
-    fetch(`${API_BASE}/api/quick-task-submissions`, {
+    apiFetch(`${API_BASE}/api/quick-task-submissions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newSubmission),
@@ -2956,7 +3103,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (updatedSub) {
-      fetch(`${API_BASE}/api/quick-task-submissions/${id}/status`, {
+      apiFetch(`${API_BASE}/api/quick-task-submissions/${id}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3006,7 +3153,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     try {
-      await fetch(`${API_BASE}/api/quick-task-submissions/${id}`, {
+      await apiFetch(`${API_BASE}/api/quick-task-submissions/${id}`, {
         method: 'DELETE',
       });
     } catch (err) {
@@ -3045,7 +3192,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Save to Server REST API
     let persistedRecord = newRecord;
     try {
-      const res = await fetch(`${API_BASE}/api/project-payment-records`, {
+      const res = await apiFetch(`${API_BASE}/api/project-payment-records`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newRecord),
@@ -3115,7 +3262,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (updatedRecord) {
       saveProjectPaymentRecordToFirestore(updatedRecord).catch(() => {});
       try {
-        await fetch(`${API_BASE}/api/project-payment-records/${id}`, {
+        await apiFetch(`${API_BASE}/api/project-payment-records/${id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(updates),
@@ -3142,7 +3289,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     deleteProjectPaymentRecordFromFirestore(id).catch(() => {});
     try {
-      await fetch(`${API_BASE}/api/project-payment-records/${id}`, {
+      await apiFetch(`${API_BASE}/api/project-payment-records/${id}`, {
         method: 'DELETE',
       });
     } catch (e) {
@@ -3153,8 +3300,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const refreshProjectPaymentRecords = async (): Promise<void> => {
+    if (currentUser?.role !== 'admin') return;
     try {
-      const res = await fetch(`${API_BASE}/api/project-payment-records`);
+      const res = await apiFetch(`${API_BASE}/api/project-payment-records`);
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.records)) {
@@ -3356,7 +3504,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     try {
-      const res = await fetch('/api/maintenance', {
+      const res = await apiFetch('/api/maintenance', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(nextConfig),
@@ -3413,6 +3561,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateProfile,
         toggleUserSkillVerification,
 
+        authToken,
+        ndaStatus,
+        activeNda,
+        ndaPrefill,
+        ndaLoading,
+        fetchActiveNda,
+        refreshNdaStatus,
+        signNda,
+        completeNdaOnboarding,
+        downloadMyNdaPdf,
+
         users,
         toggleUserStatus,
         toggleEmailVerification,
@@ -3448,7 +3607,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addEarning,
         updateEarningStatus,
 
-        hasAdminSessionToken: Boolean(authToken && currentUser?.role === 'admin'),
+        hasAdminSessionToken: Boolean(currentUser?.role === 'admin'),
         verifyAdminSession,
         executeBulkEarningCredit,
         fetchBulkCreditBatches,

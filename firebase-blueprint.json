@@ -20,7 +20,9 @@
         "profileStatus": { "type": "string", "description": "Profile completion stage" },
         "avatar": { "type": "string", "description": "User avatar initials or URL" },
         "status": { "type": "string", "enum": ["active", "suspended", "pending"], "description": "Account status" },
-        "createdAt": { "type": "string", "description": "Creation timestamp" }
+        "createdAt": { "type": "string", "description": "Creation timestamp" },
+        "nda_signed_version": { "type": "string", "description": "Latest signed NDA version" },
+        "nda_signed_at": { "type": "string", "description": "Timestamp of latest NDA signature" }
       },
       "required": ["id", "firstName", "lastName", "email", "role", "status", "createdAt"]
     },

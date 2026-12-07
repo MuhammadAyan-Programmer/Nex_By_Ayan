@@ -34,11 +34,13 @@ import { AdminProjectPaymentRecordsView } from './components/admin/AdminProjectP
 import { AdminUsersView } from './components/admin/AdminUsersView';
 import { AdminSettingsView } from './components/admin/AdminSettingsView';
 import { AdminMaintenanceView } from './components/admin/AdminMaintenanceView';
+import { AdminNDAView } from './components/admin/AdminNDAView';
+import { NdaSigningPage } from './components/nda/NdaSigningPage';
 import { MaintenancePage } from './components/common/MaintenancePage';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 
 const AppContent: React.FC = () => {
-  const { currentUser, projects, logout, maintenanceState, toggleMaintenance } = useApp();
+  const { currentUser, projects, logout, maintenanceState, toggleMaintenance, ndaStatus } = useApp();
 
   // Auth & Project Modals
   const [isAuthOpen, setIsAuthOpen] = useState(false);
@@ -224,6 +226,83 @@ const AppContent: React.FC = () => {
     );
   }
 
+  // Approval Gate (Contributors awaiting approval or rejected stay on their respective gate before NDA)
+  const isPendingApproval = currentUser.role !== 'admin' && currentUser.approvalStatus === 'pending';
+  const isRejected = currentUser.role !== 'admin' && currentUser.approvalStatus === 'rejected';
+
+  if (isPendingApproval) {
+    return (
+      <div className="min-h-screen bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-white rounded-2xl p-6 border border-slate-200 shadow-2xl text-center space-y-4">
+          <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-600 border border-amber-200 flex items-center justify-center mx-auto text-2xl shadow-inner">
+            ⏳
+          </div>
+          <h2 className="text-xl font-bold text-slate-900">Your account is pending admin approval</h2>
+          <p className="text-sm font-semibold text-slate-700">
+            Registration Submitted Successfully
+          </p>
+          <p className="text-xs text-slate-500 leading-relaxed">
+            Your contributor profile has been registered and is currently awaiting review by the platform administrator. Once approved, you will be able to sign in and access the dashboard.
+          </p>
+          <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800 text-left">
+            <span className="font-bold block mb-0.5">Account Details:</span>
+            <span>{currentUser.email} • Registered {currentUser.createdAt ? currentUser.createdAt.split('T')[0] : 'Today'}</span>
+          </div>
+          <div className="pt-2">
+            <button
+              type="button"
+              id="btn-pending-gate-return"
+              onClick={() => logout()}
+              className="w-full py-3 px-4 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs transition-colors shadow-sm cursor-pointer"
+            >
+              Sign Out & Return Home
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (isRejected) {
+    return (
+      <div className="min-h-screen bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-white rounded-2xl p-6 border border-slate-200 shadow-2xl text-center space-y-4">
+          <div className="w-14 h-14 rounded-2xl bg-rose-50 text-rose-600 border border-rose-200 flex items-center justify-center mx-auto text-2xl shadow-inner">
+            ✕
+          </div>
+          <h2 className="text-xl font-bold text-slate-900">Account Registration Declined</h2>
+          <p className="text-sm font-semibold text-rose-700">
+            Your registration was not approved by the administrator.
+          </p>
+          {currentUser.rejectionReason && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 text-left">
+              <span className="font-bold block mb-0.5">Reason:</span>
+              <span>{currentUser.rejectionReason}</span>
+            </div>
+          )}
+          <p className="text-xs text-slate-500 leading-relaxed">
+            Please contact the administration team at support@nexora.work if you believe this is an error.
+          </p>
+          <div className="pt-2">
+            <button
+              type="button"
+              id="btn-rejected-gate-return"
+              onClick={() => logout()}
+              className="w-full py-3 px-4 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs transition-colors shadow-sm cursor-pointer"
+            >
+              Sign Out & Return Home
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 1.5 MANDATORY ONE-TIME NDA SIGNING GATE (Shows ONLY the NDA page + logout until signed)
+  if (ndaStatus?.requiresSignature) {
+    return <NdaSigningPage />;
+  }
+
   // 2. ADMIN DASHBOARD VIEW (Strict dashboard layout: Left Sidebar + Main Content)
   if (currentUser.role === 'admin') {
     return (
@@ -330,6 +409,7 @@ const AppContent: React.FC = () => {
               )}
               {adminTab === 'bulk-earning-credit' && <AdminBulkEarningCreditView />}
               {adminTab === 'project-payment-records' && <AdminProjectPaymentRecordsView />}
+              {adminTab === 'nda' && <AdminNDAView />}
               {adminTab === 'maintenance' && <AdminMaintenanceView />}
               {adminTab === 'settings' && <AdminSettingsView onNavigateToMaintenance={() => setAdminTab('maintenance')} />}
             </ErrorBoundary>
@@ -371,78 +451,6 @@ const AppContent: React.FC = () => {
   }
 
   // 3. CONTRIBUTOR DASHBOARD VIEW
-  // Strict check: Only users who are Approved by the Admin are allowed to access the application.
-  const isPendingApproval = currentUser.role !== 'admin' && currentUser.approvalStatus === 'pending';
-  const isRejected = currentUser.role !== 'admin' && currentUser.approvalStatus === 'rejected';
-
-  if (isPendingApproval) {
-    return (
-      <div className="min-h-screen bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-        <div className="max-w-md w-full bg-white rounded-2xl p-6 border border-slate-200 shadow-2xl text-center space-y-4">
-          <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-600 border border-amber-200 flex items-center justify-center mx-auto text-2xl shadow-inner">
-            ⏳
-          </div>
-          <h2 className="text-xl font-bold text-slate-900">Your account is pending admin approval</h2>
-          <p className="text-sm font-semibold text-slate-700">
-            Registration Submitted Successfully
-          </p>
-          <p className="text-xs text-slate-500 leading-relaxed">
-            Your contributor profile has been registered and is currently awaiting review by the platform administrator. Once approved, you will be able to sign in and access the dashboard.
-          </p>
-          <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800 text-left">
-            <span className="font-bold block mb-0.5">Account Details:</span>
-            <span>{currentUser.email} • Registered {currentUser.createdAt ? currentUser.createdAt.split('T')[0] : 'Today'}</span>
-          </div>
-          <div className="pt-2">
-            <button
-              type="button"
-              id="btn-pending-gate-return"
-              onClick={() => logout()}
-              className="w-full py-3 px-4 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs transition-colors shadow-sm cursor-pointer"
-            >
-              Sign Out & Return Home
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (isRejected) {
-    return (
-      <div className="min-h-screen bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-        <div className="max-w-md w-full bg-white rounded-2xl p-6 border border-slate-200 shadow-2xl text-center space-y-4">
-          <div className="w-14 h-14 rounded-2xl bg-rose-50 text-rose-600 border border-rose-200 flex items-center justify-center mx-auto text-2xl shadow-inner">
-            ✕
-          </div>
-          <h2 className="text-xl font-bold text-slate-900">Account Registration Declined</h2>
-          <p className="text-sm font-semibold text-rose-700">
-            Your registration was not approved by the administrator.
-          </p>
-          {currentUser.rejectionReason && (
-            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 text-left">
-              <span className="font-bold block mb-0.5">Reason:</span>
-              <span>{currentUser.rejectionReason}</span>
-            </div>
-          )}
-          <p className="text-xs text-slate-500 leading-relaxed">
-            Please contact the administration team at support@nexora.work if you believe this is an error.
-          </p>
-          <div className="pt-2">
-            <button
-              type="button"
-              id="btn-rejected-gate-return"
-              onClick={() => logout()}
-              className="w-full py-3 px-4 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs transition-colors shadow-sm cursor-pointer"
-            >
-              Sign Out & Return Home
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   // "IMPORTANT UI : After user login, show ONLY the dashboard interface with: Left Sidebar, Main Dashboard Content.
   // The footer and public website sections should be hidden inside the logged-in dashboard."
   return (

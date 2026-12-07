@@ -49,14 +49,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setIsPendingApprovalError(false);
     setIsRejectedError(false);
     const cleanEmail = email.trim().toLowerCase();
-    const cleanPassword = password.trim();
-    if (!cleanEmail || !cleanPassword) {
+    if (!cleanEmail || !password.trim()) {
       setError('Please enter your email and password.');
       return;
     }
 
     setLoading(true);
-    const res = await login(cleanEmail, cleanPassword);
+    const res = await login(cleanEmail, password);
     setLoading(false);
 
     if (res.success) {

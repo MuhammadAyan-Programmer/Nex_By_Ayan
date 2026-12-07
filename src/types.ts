@@ -120,6 +120,8 @@ export interface UserProfile {
   verificationToken?: string;
   verificationTokenExpiresAt?: number;
   requiresEmailVerification?: boolean;
+  nda_signed_version?: string | null;
+  nda_signed_at?: string | null;
 }
 
 export interface ProjectApplication {
@@ -289,4 +291,116 @@ export interface MaintenanceState {
   status: MaintenanceStatus;
   timeRemainingMs: number;
   timeUntilStartMs: number;
+}
+
+export interface NdaVersion {
+  id: string;
+  version: string;
+  title: string;
+  full_text: string;
+  sha256_hash: string;
+  created_at: string;
+  is_active: boolean;
+  created_by?: string;
+}
+
+export interface NdaStatusInfo {
+  requiresSignature: boolean;
+  signed?: boolean;
+  exempt: boolean;
+  activeVersion: string;
+  signedVersion: string | null;
+  signedAt: string | null;
+  needsReSign: boolean;
+  requireAdminNda?: boolean;
+  latestSignatureId?: string;
+}
+
+export interface NdaPrefillData {
+  fullLegalName: string;
+  cnicIdNumber: string;
+  dateOfBirth: string;
+  address: string;
+  cityCountry: string;
+  place: string;
+  email: string;
+  phone: string;
+}
+
+export interface NdaSettings {
+  require_admin_nda: boolean;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export interface NdaSignPayload {
+  fullLegalName: string;
+  cnicIdNumber: string;
+  dateOfBirth: string;
+  address: string;
+  cityCountry: string;
+  place: string;
+  email: string;
+  phone: string;
+  ageConfirmation: boolean;
+  typedSignature: string;
+  signatureImage?: string | null;
+  scrolledToBottom: boolean;
+  ndaTextHash: string;
+}
+
+export interface NdaSignReceipt {
+  success: boolean;
+  message: string;
+  signatureId: string;
+  signedAt: string;
+  ndaVersion: string;
+  ndaTextHash: string;
+  emailSent: boolean;
+  ndaStatus: NdaStatusInfo;
+}
+
+export interface AdminNdaUserRow {
+  userId: string;
+  name: string;
+  email: string;
+  role: 'contributor' | 'admin';
+  approvalStatus: 'pending' | 'approved' | 'rejected';
+  complianceStatus: 'signed' | 'not_signed' | 'needs_resign' | 'exempt';
+  signedVersion: string | null;
+  signedAt: string | null;
+  signatureId: string | null;
+  maskedCnic: string | null;
+  place: string | null;
+  activeVersion: string;
+}
+
+export interface AdminNdaOverviewResponse {
+  success: boolean;
+  activeVersion: {
+    id: string;
+    version: string;
+    title: string;
+    sha256_hash: string;
+    created_at: string;
+    full_text: string;
+  };
+  versions: Array<{
+    id: string;
+    version: string;
+    title: string;
+    sha256_hash: string;
+    created_at: string;
+    is_active: boolean;
+    created_by?: string;
+  }>;
+  settings: NdaSettings;
+  counts: {
+    totalUsers: number;
+    signedCount: number;
+    unsignedCount: number;
+    needsResignCount: number;
+    exemptCount: number;
+  };
+  users: AdminNdaUserRow[];
 }

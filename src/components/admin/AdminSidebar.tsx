@@ -15,6 +15,7 @@ import {
   Zap,
   BookOpen,
   DollarSign,
+  ShieldCheck,
 } from 'lucide-react';
 import { LogoIcon } from '../common/Logo';
 
@@ -29,6 +30,7 @@ export type AdminTab =
   | 'payments'
   | 'bulk-earning-credit'
   | 'project-payment-records'
+  | 'nda'
   | 'maintenance'
   | 'settings';
 
@@ -43,7 +45,7 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
   setActiveTab,
   onOpenCreateProject,
 }) => {
-  const { currentUser, logout, applications, withdrawals, maintenanceState, users, quickTaskSubmissions } = useApp();
+  const { currentUser, logout, applications, withdrawals, maintenanceState, users, quickTaskSubmissions, ndaStatus } = useApp();
 
   const pendingApprovals = users.filter(
     (u) => u.role !== 'admin' && u.approvalStatus === 'pending'
@@ -59,6 +61,14 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
 
   const pendingQuickTaskSubs = quickTaskSubmissions.filter(
     (s) => s.status === 'pending'
+  ).length;
+
+  const activeNdaVer = ndaStatus?.activeVersion || '1.0';
+  const unsignedNdaCount = users.filter(
+    (u) =>
+      u.role !== 'admin' &&
+      u.approvalStatus !== 'rejected' &&
+      u.nda_signed_version !== activeNdaVer
   ).length;
 
   const navItems: { id: AdminTab; label: string; icon: React.ElementType; badge?: number; statusBadge?: string }[] = [
@@ -99,6 +109,12 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
       id: 'project-payment-records',
       label: 'Project Payment Records',
       icon: BookOpen,
+    },
+    {
+      id: 'nda',
+      label: 'NDA Compliance',
+      icon: ShieldCheck,
+      badge: unsignedNdaCount > 0 ? unsignedNdaCount : undefined,
     },
     {
       id: 'maintenance',
