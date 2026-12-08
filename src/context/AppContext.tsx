@@ -1979,15 +1979,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const rejectUser = async (id: string, reason?: string): Promise<boolean> => {
-    try {
-      apiFetch(`${API_BASE}/api/users/${id}/reject`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason }),
-      }).catch(() => {});
-    } catch (e) {
-      console.warn('Reject user notice:', e);
-    }
+    let updatedUserSnapshot: UserProfile | null = null;
     setUsers((prev) => {
       const next = prev.map((u) => {
         if (u.id === id) {
@@ -1996,6 +1988,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             approvalStatus: 'rejected',
             rejectionReason: reason || 'Registration rejected by administrator',
           };
+          updatedUserSnapshot = updated;
           saveUserToFirestore(updated).catch(() => {});
           return updated;
         }
@@ -2004,6 +1997,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveStorage('users', next);
       return next;
     });
+    try {
+      const res = await apiFetch(`${API_BASE}/api/users/${id}/reject`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason }),
+      });
+      if (res.status === 404 && updatedUserSnapshot) {
+        await apiFetch(`${API_BASE}/api/users/sync`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user: updatedUserSnapshot }),
+        }).catch(() => {});
+      }
+    } catch (e) {
+      console.warn('Reject user notice:', e);
+    }
     return true;
   };
 
@@ -2014,13 +2023,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   ): Promise<boolean> => {
     if (status === 'approved') return approveUser(id);
     if (status === 'rejected') return rejectUser(id, reason);
-    try {
-      apiFetch(`${API_BASE}/api/users/${id}/approval-status`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status, reason }),
-      }).catch(() => {});
-    } catch (e) {}
+    let updatedUserSnapshot: UserProfile | null = null;
     setUsers((prev) => {
       const next = prev.map((u) => {
         if (u.id === id) {
@@ -2029,6 +2032,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             approvalStatus: status,
             rejectionReason: (status as string) === 'rejected' ? reason : undefined,
           };
+          updatedUserSnapshot = updated;
           saveUserToFirestore(updated).catch(() => {});
           return updated;
         }
@@ -2037,6 +2041,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveStorage('users', next);
       return next;
     });
+    try {
+      const res = await apiFetch(`${API_BASE}/api/users/${id}/approval-status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status, reason }),
+      });
+      if (res.status === 404 && updatedUserSnapshot) {
+        await apiFetch(`${API_BASE}/api/users/sync`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user: updatedUserSnapshot }),
+        }).catch(() => {});
+      }
+    } catch (e) {}
     return true;
   };
 
