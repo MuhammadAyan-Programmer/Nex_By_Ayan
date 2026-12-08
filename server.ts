@@ -45,9 +45,16 @@ const app = express();
 const PORT = 3000;
 
 // Initialize Database connection (PostgreSQL if configured, otherwise file persistence)
-db.init().catch((err) => {
-  console.error('[Server] Database initialization failed:', err);
-});
+let dbReadyPromise: Promise<void> | null = null;
+function ensureDbReady(): Promise<void> {
+  if (!dbReadyPromise) {
+    dbReadyPromise = db.init().catch((err) => {
+      console.error('[Server] Database initialization failed:', err);
+    });
+  }
+  return dbReadyPromise;
+}
+ensureDbReady();
 
 // CORS and Preflight headers for production & cross-origin deployment
 app.use((req, res, next) => {
@@ -224,70 +231,47 @@ function checkCookieCsrfOrigin(req: Request, res: Response): boolean {
 }
 
 async function requireAuth(req: Request, res: Response, next: NextFunction) {
-  if (!checkCookieCsrfOrigin(req, res)) return;
-  const user = await resolveAuthenticatedUser(req);
-  if (!user) {
-    return res.status(401).json({
-      success: false,
-      code: 'AUTH_REQUIRED',
-      message: 'Authentication required. Please verify your session to continue.',
-    });
+  try {
+    if (!checkCookieCsrfOrigin(req, res)) return;
+    const user = await resolveAuthenticatedUser(req);
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        code: 'AUTH_REQUIRED',
+        message: 'Authentication required. Please verify your session to continue.',
+      });
+    }
+    (req as any).authUser = user;
+    next();
+  } catch (err) {
+    next(err);
   }
-  (req as any).authUser = user;
-  next();
 }
 
 async function requireNdaSigned(req: Request, res: Response, next: NextFunction) {
-  const user = (req as any).authUser as StoredUser | undefined;
-  if (!user) {
-    return res.status(401).json({
-      success: false,
-      code: 'AUTH_REQUIRED',
-      message: 'Authentication required.',
-    });
-  }
-  if (user.role !== 'admin') {
-    const approval = user.approvalStatus || 'approved';
-    if (approval === 'pending') {
-      return res.status(403).json({
+  try {
+    const user = (req as any).authUser as StoredUser | undefined;
+    if (!user) {
+      return res.status(401).json({
         success: false,
-        code: 'PENDING_APPROVAL',
-        message: 'Your account is pending admin approval.',
+        code: 'AUTH_REQUIRED',
+        message: 'Authentication required.',
       });
     }
-    if (approval === 'rejected') {
-      return res.status(403).json({
-        success: false,
-        code: 'ACCOUNT_REJECTED',
-        message: user.rejectionReason || 'Your account registration was rejected.',
-      });
-    }
-  }
-  const ndaStatus = await db.getNdaStatusForUser(user);
-  if (ndaStatus.requiresSignature) {
-    return res.status(403).json({
-      success: false,
-      code: 'NDA_REQUIRED',
-      message: `You must read and sign Contributor NDA v${ndaStatus.activeVersion} before accessing Nexora Workforce.`,
-      activeVersion: ndaStatus.activeVersion,
-      redirectTo: '/nda',
-    });
-  }
-  (req as any).ndaStatus = ndaStatus;
-  next();
-}
-
-async function enforceNdaIfAuthenticated(req: Request, res: Response, next: NextFunction) {
-  const user = await resolveAuthenticatedUser(req);
-  if (user) {
-    (req as any).authUser = user;
     if (user.role !== 'admin') {
       const approval = user.approvalStatus || 'approved';
-      if (approval === 'pending' || approval === 'rejected') {
+      if (approval === 'pending') {
         return res.status(403).json({
           success: false,
-          code: approval === 'pending' ? 'PENDING_APPROVAL' : 'ACCOUNT_REJECTED',
-          message: 'Account approval required.',
+          code: 'PENDING_APPROVAL',
+          message: 'Your account is pending admin approval.',
+        });
+      }
+      if (approval === 'rejected') {
+        return res.status(403).json({
+          success: false,
+          code: 'ACCOUNT_REJECTED',
+          message: user.rejectionReason || 'Your account registration was rejected.',
         });
       }
     }
@@ -301,40 +285,79 @@ async function enforceNdaIfAuthenticated(req: Request, res: Response, next: Next
         redirectTo: '/nda',
       });
     }
+    (req as any).ndaStatus = ndaStatus;
+    next();
+  } catch (err) {
+    next(err);
   }
-  next();
+}
+
+async function enforceNdaIfAuthenticated(req: Request, res: Response, next: NextFunction) {
+  try {
+    const user = await resolveAuthenticatedUser(req);
+    if (user) {
+      (req as any).authUser = user;
+      if (user.role !== 'admin') {
+        const approval = user.approvalStatus || 'approved';
+        if (approval === 'pending' || approval === 'rejected') {
+          return res.status(403).json({
+            success: false,
+            code: approval === 'pending' ? 'PENDING_APPROVAL' : 'ACCOUNT_REJECTED',
+            message: 'Account approval required.',
+          });
+        }
+      }
+      const ndaStatus = await db.getNdaStatusForUser(user);
+      if (ndaStatus.requiresSignature) {
+        return res.status(403).json({
+          success: false,
+          code: 'NDA_REQUIRED',
+          message: `You must read and sign Contributor NDA v${ndaStatus.activeVersion} before accessing Nexora Workforce.`,
+          activeVersion: ndaStatus.activeVersion,
+          redirectTo: '/nda',
+        });
+      }
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 async function requireAdmin(req: Request, res: Response, next: NextFunction) {
-  if (!checkCookieCsrfOrigin(req, res)) return;
-  const user = await resolveAuthenticatedUser(req);
-  if (!user) {
-    return res.status(401).json({
-      success: false,
-      code: 'AUTH_REQUIRED',
-      message: 'Admin authentication required. Please re-enter your admin password to continue.',
-    });
+  try {
+    if (!checkCookieCsrfOrigin(req, res)) return;
+    const user = await resolveAuthenticatedUser(req);
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        code: 'AUTH_REQUIRED',
+        message: 'Admin authentication required. Please re-enter your admin password to continue.',
+      });
+    }
+    if (user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN',
+        message: 'Administrator privileges are required to perform this action.',
+      });
+    }
+    const ndaStatus = await db.getNdaStatusForUser(user);
+    if (ndaStatus.requiresSignature) {
+      return res.status(403).json({
+        success: false,
+        code: 'NDA_REQUIRED',
+        message: `You must sign active NDA v${ndaStatus.activeVersion} before accessing administrator tools.`,
+        activeVersion: ndaStatus.activeVersion,
+        redirectTo: '/nda',
+      });
+    }
+    (req as any).authUser = user;
+    (req as any).ndaStatus = ndaStatus;
+    next();
+  } catch (err) {
+    next(err);
   }
-  if (user.role !== 'admin') {
-    return res.status(403).json({
-      success: false,
-      code: 'FORBIDDEN',
-      message: 'Administrator privileges are required to perform this action.',
-    });
-  }
-  const ndaStatus = await db.getNdaStatusForUser(user);
-  if (ndaStatus.requiresSignature) {
-    return res.status(403).json({
-      success: false,
-      code: 'NDA_REQUIRED',
-      message: `You must sign active NDA v${ndaStatus.activeVersion} before accessing administrator tools.`,
-      activeVersion: ndaStatus.activeVersion,
-      redirectTo: '/nda',
-    });
-  }
-  (req as any).authUser = user;
-  (req as any).ndaStatus = ndaStatus;
-  next();
 }
 
 // Simple in-memory rate limiter for NDA sign endpoint
@@ -392,6 +415,16 @@ function parseEmailTokens(input: unknown): string[] {
 
 // =================== API ROUTER ===================
 const apiRouter = express.Router();
+
+// Ensure database initialization completes before handling any API request (essential on cold starts)
+apiRouter.use(async (_req: Request, _res: Response, next: NextFunction) => {
+  try {
+    await ensureDbReady();
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
 
 // Health check endpoint
 apiRouter.get('/health', async (_req: Request, res: Response) => {
@@ -2923,6 +2956,23 @@ apiRouter.get(['/', '/health'], async (_req: Request, res: Response) => {
 // =================== RESET API ===================
 apiRouter.post('/reset', requireAdmin, async (_req: Request, res: Response) => {
   res.json({ success: true, message: 'Reset acknowledged.' });
+});
+
+// API 404 fallback & JSON error middleware (never emit HTML or plain text for /api/*)
+apiRouter.use((_req: Request, res: Response) => {
+  return res.status(404).json({
+    success: false,
+    message: 'API endpoint not found.',
+  });
+});
+
+apiRouter.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('[API Error]', err);
+  if (res.headersSent) return;
+  return res.status(err?.statusCode || 500).json({
+    success: false,
+    message: err?.message || 'Internal server error.',
+  });
 });
 
 // Mount the API Router strictly on '/api' so root '/' serves the React SPA via Vite

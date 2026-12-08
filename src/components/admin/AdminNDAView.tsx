@@ -16,6 +16,20 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
+async function parseJsonSafe(res: Response): Promise<any> {
+  const raw = await res.text();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error(
+      `Server returned an unexpected response (HTTP ${res.status}). Please refresh or try again.`
+    );
+  }
+}
+
 export const AdminNDAView: React.FC = () => {
   const { authToken } = useApp();
 
@@ -47,13 +61,13 @@ export const AdminNDAView: React.FC = () => {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/nda/admin/overview', {
+      const res = await fetch(`${API_BASE}/api/nda/admin/overview`, {
         credentials: 'include',
         headers: authHeaders(),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok || !data?.success) {
-        throw new Error(data?.message || 'Failed to load NDA compliance overview.');
+        throw new Error(data?.message || `Failed to load NDA compliance overview (HTTP ${res.status}).`);
       }
       setOverview(data as AdminNdaOverviewResponse);
     } catch (err: any) {
@@ -78,7 +92,7 @@ export const AdminNDAView: React.FC = () => {
     setErrorMsg(null);
     const nextRequireAdmin = !overview.settings.require_admin_nda;
     try {
-      const res = await fetch('/api/nda/admin/settings', {
+      const res = await fetch(`${API_BASE}/api/nda/admin/settings`, {
         method: 'PATCH',
         credentials: 'include',
         headers: {
@@ -87,7 +101,7 @@ export const AdminNDAView: React.FC = () => {
         },
         body: JSON.stringify({ require_admin_nda: nextRequireAdmin }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok || !data?.success) {
         throw new Error(data?.message || 'Failed to update admin NDA setting.');
       }
@@ -101,12 +115,16 @@ export const AdminNDAView: React.FC = () => {
   };
 
   const handleExportCsv = async () => {
+    setErrorMsg(null);
     try {
-      const res = await fetch('/api/nda/admin/export-csv', {
+      const res = await fetch(`${API_BASE}/api/nda/admin/export-csv`, {
         credentials: 'include',
         headers: authHeaders(),
       });
-      if (!res.ok) throw new Error('Failed to export compliance CSV.');
+      if (!res.ok) {
+        const errData = await parseJsonSafe(res).catch(() => null);
+        throw new Error(errData?.message || `Failed to export compliance CSV (HTTP ${res.status}).`);
+      }
       const blob = await res.blob();
       const cd = res.headers.get('content-disposition') || '';
       const match = cd.match(/filename="?([^"]+)"?/i);
@@ -126,15 +144,19 @@ export const AdminNDAView: React.FC = () => {
 
   const handlePdfAction = async (row: AdminNdaUserRow, mode: 'view' | 'download') => {
     if (!row.signatureId) return;
+    setErrorMsg(null);
     try {
       const res = await fetch(
-        `/api/nda/admin/signatures/${row.signatureId}/pdf${mode === 'download' ? '?download=1' : ''}`,
+        `${API_BASE}/api/nda/admin/signatures/${row.signatureId}/pdf${mode === 'download' ? '?download=1' : ''}`,
         {
           credentials: 'include',
           headers: authHeaders(),
         }
       );
-      if (!res.ok) throw new Error('Unable to retrieve signed NDA PDF.');
+      if (!res.ok) {
+        const errData = await parseJsonSafe(res).catch(() => null);
+        throw new Error(errData?.message || `Unable to retrieve signed NDA PDF (HTTP ${res.status}).`);
+      }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       if (mode === 'download') {
@@ -179,7 +201,7 @@ export const AdminNDAView: React.FC = () => {
     setPublishing(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/nda/admin/versions', {
+      const res = await fetch(`${API_BASE}/api/nda/admin/versions`, {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -192,7 +214,7 @@ export const AdminNDAView: React.FC = () => {
           full_text: newFullText,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok || !data?.success) {
         throw new Error(data?.message || 'Failed to publish NDA version.');
       }

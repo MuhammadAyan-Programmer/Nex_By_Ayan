@@ -648,7 +648,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        throw new Error(`Unexpected server response (HTTP ${res.status}). Please try again.`);
+      }
       if (!res.ok || !data?.success) {
         throw new Error(data?.message || 'Failed to record NDA signature.');
       }

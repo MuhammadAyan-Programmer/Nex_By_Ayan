@@ -393,6 +393,7 @@ class DatabaseService {
   };
   private earningsMutex: Promise<void> = Promise.resolve();
   private ndaMutex: Promise<void> = Promise.resolve();
+  private refreshPromise: Promise<void> | null = null;
 
   constructor() {
     const rawUsers = loadJsonFile<StoredUser[]>('users.json', []);
@@ -870,7 +871,16 @@ class DatabaseService {
     );
   }
 
-  private async refreshFromSql(): Promise<void> {
+  private refreshFromSql(): Promise<void> {
+    if (!this.pool) return Promise.resolve();
+    if (this.refreshPromise) return this.refreshPromise;
+    this.refreshPromise = this.executeRefreshFromSql().finally(() => {
+      this.refreshPromise = null;
+    });
+    return this.refreshPromise;
+  }
+
+  private async executeRefreshFromSql(): Promise<void> {
     if (!this.pool) return;
     try {
       const usersRes = await this.pool.query('SELECT * FROM users ORDER BY created_at DESC');

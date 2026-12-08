@@ -1,6 +1,5 @@
 import fs from 'fs';
 import path from 'path';
-import PDFDocument from 'pdfkit';
 import type { StoredNdaSignature, StoredNdaVersion } from './db.ts';
 
 function resolveDataDir(): string {
@@ -84,6 +83,8 @@ export async function generateSignedNdaPdf(
 ): Promise<{ buffer: Buffer; filePath: string; filename: string }> {
   const filename = `Nexora-Contributor-NDA-v${ndaVersion.version}-${signature.user_id}.pdf`;
   const filePath = getSafeNdaPdfPath(signature.id);
+  const pdfkitModule = await import('pdfkit');
+  const PDFDocument = (pdfkitModule as any).default || pdfkitModule;
 
   const buffer = await new Promise<Buffer>((resolve, reject) => {
     const doc = new PDFDocument({
