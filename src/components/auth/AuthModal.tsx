@@ -7,7 +7,9 @@ import { CountrySelect } from '../common/CountrySelect';
 interface AuthModalProps {
   isOpen: boolean;
   onClose: () => void;
-  initialMode?: 'login' | 'register';
+  initialMode?: 'login' | 'register' | 'forgot' | 'reset';
+  resetToken?: string;
+  resetSource?: 'server' | 'firebase';
   onOpenVerification?: (data: {
     email: string;
     token?: string;
@@ -22,13 +24,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   isOpen,
   onClose,
   initialMode = 'login',
+  resetToken,
+  resetSource = 'server',
 }) => {
-  const { login, register, sendPasswordReset } = useApp();
-  const [mode, setMode] = useState<'login' | 'register' | 'forgot'>(initialMode);
+  const { login, register, sendPasswordReset, completePasswordReset } = useApp();
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset'>(initialMode);
 
   // Form states
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
@@ -46,6 +51,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setMode(initialMode);
       setError(null);
       setResetNotice(null);
+      setConfirmPassword('');
       setIsPendingApprovalError(false);
       setIsRejectedError(false);
       setRegSuccessNotice(null);
@@ -135,6 +141,36 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
+  const handleCompleteResetSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setResetNotice(null);
+    if (!resetToken) {
+      setError('Password reset token is missing or invalid. Please request a new reset link.');
+      return;
+    }
+    if (password.trim().length < 6) {
+      setError('New password must be at least 6 characters long.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setLoading(true);
+    const res = await completePasswordReset(resetToken, password, resetSource);
+    setLoading(false);
+    if (res.success) {
+      if (res.email) setEmail(res.email);
+      setPassword('');
+      setConfirmPassword('');
+      setResetNotice(res.message);
+      setMode('login');
+    } else {
+      setError(res.message);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto">
       <div
@@ -203,7 +239,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <div>
                   <p>{resetNotice}</p>
                   <p className="text-[11px] text-emerald-700 mt-1">
-                    If you do not receive an email within a few minutes, contact an administrator to restore your login password.
+                    Wait 1–2 minutes and check your Spam/Junk folder if you don&apos;t see it in your Inbox. If needed, an administrator can also set a temporary password for your account.
                   </p>
                 </div>
               </div>
@@ -412,6 +448,79 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-lg shadow-sm transition-colors disabled:opacity-50 cursor-pointer"
                 >
                   {loading ? 'Sending Reset Link...' : 'Send Password Reset Link'}
+                </button>
+                <div className="pt-3 border-t border-slate-100 text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('login');
+                      setError(null);
+                      setResetNotice(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-indigo-700 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Back to Sign In
+                  </button>
+                </div>
+              </form>
+            ) : mode === 'reset' ? (
+              <form onSubmit={handleCompleteResetSubmit} className="space-y-4">
+                <div className="flex items-center gap-2 text-slate-900">
+                  <KeyRound className="w-4 h-4 text-indigo-600" />
+                  <h4 className="text-sm font-bold">Set a New Password</h4>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Enter your new Nexora Workforce password below (minimum 6 characters).
+                </p>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-800 mb-1.5">
+                    New Password
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-3" />
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      placeholder="Minimum 6 characters"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      className="w-full pl-9 pr-10 py-2.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 shadow-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 focus:outline-none"
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-800 mb-1.5">
+                    Confirm New Password
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-3" />
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      placeholder="Re-enter new password"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      className="w-full pl-9 pr-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 shadow-xs"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-lg shadow-sm transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {loading ? 'Updating Password...' : 'Save New Password'}
                 </button>
                 <div className="pt-3 border-t border-slate-100 text-center">
                   <button

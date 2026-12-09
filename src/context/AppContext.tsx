@@ -71,6 +71,7 @@ import {
   firebaseSignInAndGetIdToken,
   firebaseEnsureUserAccount,
   firebaseSendPasswordReset,
+  firebaseConfirmPasswordResetWithCode,
   firebaseAdminProvisionPassword,
   checkFirestoreEmailExists,
   firebaseResendVerificationEmail,
@@ -79,6 +80,8 @@ import {
 } from '../lib/firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
 
+export const MIN_WITHDRAWAL_AMOUNT = 10;
+
 interface AppContextType {
   firebaseConnected: boolean;
   firebaseProjectId: string;
@@ -86,6 +89,11 @@ interface AppContextType {
   setCurrentUser: (user: UserProfile | null) => void;
   login: (email: string, password: string) => Promise<{ success: boolean; message?: string; code?: string; userEmail?: string }>;
   sendPasswordReset: (email: string) => Promise<{ success: boolean; message: string; code?: string }>;
+  completePasswordReset: (
+    token: string,
+    newPassword: string,
+    source?: 'server' | 'firebase'
+  ) => Promise<{ success: boolean; email?: string; message: string }>;
   register: (data: {
     firstName: string;
     lastName: string;
@@ -1479,7 +1487,101 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const sendPasswordReset = async (
     email: string
   ): Promise<{ success: boolean; message: string; code?: string }> => {
-    return firebaseSendPasswordReset(email);
+    const normEmail = email.trim().toLowerCase();
+    if (!normEmail) {
+      return { success: false, message: 'Please enter your email address.' };
+    }
+
+    let existsInNexora = users.some(
+      (u) => u.email.toLowerCase() === normEmail && u.role !== 'admin'
+    );
+    let serverEmailSent = false;
+    let isAdminAccount = false;
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      const resp = await fetch(`${API_BASE}/api/auth/forgot-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: normEmail }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      if (resp.status === 429) {
+        const errData = await resp.json().catch(() => null);
+        return {
+          success: false,
+          message: errData?.message || 'Too many reset requests. Please wait a few minutes and try again.',
+        };
+      }
+      if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        if (data?.isAdmin) isAdminAccount = true;
+        if (data?.existsInNexora) existsInNexora = true;
+        if (data?.serverEmailSent) serverEmailSent = true;
+      }
+    } catch (err) {
+      console.warn('[Auth] Server forgot-password check notice:', err);
+    }
+
+    if (isAdminAccount) {
+      return {
+        success: true,
+        message: `If an account exists for ${normEmail}, a password reset link has been sent.`,
+      };
+    }
+
+    const fbRes = await firebaseSendPasswordReset(normEmail, {
+      knownExistingContributor: existsInNexora,
+    });
+
+    if (fbRes.success || serverEmailSent) {
+      return {
+        success: true,
+        message: `A password reset link has been requested for ${normEmail}. Please check your Inbox and Spam/Junk folder (look for emails from Nexora Workforce or noreply@imperial-archive-0cbh2.firebaseapp.com).`,
+      };
+    }
+
+    return fbRes;
+  };
+
+  const completePasswordReset = async (
+    token: string,
+    newPassword: string,
+    source: 'server' | 'firebase' = 'server'
+  ): Promise<{ success: boolean; email?: string; message: string }> => {
+    if (source === 'firebase') {
+      const fbRes = await firebaseConfirmPasswordResetWithCode(token, newPassword);
+      return fbRes;
+    }
+    try {
+      const resp = await fetch(`${API_BASE}/api/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, newPassword }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.success) {
+        if (data.email) {
+          firebaseEnsureUserAccount(data.email, newPassword).catch(() => {});
+        }
+        return {
+          success: true,
+          email: data.email,
+          message: data.message || 'Password updated successfully! You can now log in.',
+        };
+      }
+      return {
+        success: false,
+        message: data?.message || 'Unable to reset password with this link.',
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Network error while resetting password. Please try again.',
+      };
+    }
   };
 
   const register = async (data: {
@@ -2848,8 +2950,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, message: 'Please select a valid payment method.' };
     }
 
-    if (amount <= 0) {
-      return { success: false, message: 'Withdrawal amount must be greater than $0.00.' };
+    if (!Number.isFinite(amount)) {
+      return { success: false, message: 'Please enter a valid numeric amount.' };
+    }
+
+    const normalizedAmount = Math.round(amount * 100) / 100;
+    const requestedCents = Math.round(normalizedAmount * 100);
+    const minCents = MIN_WITHDRAWAL_AMOUNT * 100;
+
+    if (requestedCents < minCents) {
+      return {
+        success: false,
+        message: `Minimum withdrawal amount is $${MIN_WITHDRAWAL_AMOUNT.toFixed(2)}.`,
+      };
     }
 
     const normCurrentEmail = currentUser.email.toLowerCase();
@@ -2871,9 +2984,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       )
       .reduce((sum, w) => sum + w.amount, 0);
 
-    const currentUsableBalance = availableTotal - pendingWithdrawalTotal;
+    const currentUsableBalance = Math.max(0, availableTotal - pendingWithdrawalTotal);
+    const usableCents = Math.round(currentUsableBalance * 100);
 
-    if (amount > currentUsableBalance) {
+    if (usableCents < minCents) {
+      return {
+        success: false,
+        message: `Minimum withdrawal limit is $${MIN_WITHDRAWAL_AMOUNT.toFixed(2)}. Available balance: $${currentUsableBalance.toFixed(2)}.`,
+      };
+    }
+
+    if (requestedCents > usableCents) {
       return {
         success: false,
         message: `Insufficient balance. Available to withdraw: $${currentUsableBalance.toFixed(2)}`,
@@ -2892,7 +3013,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       userId: currentUser.id,
       userName: `${currentUser.firstName} ${currentUser.lastName}`.trim(),
       userEmail: currentUser.email,
-      amount,
+      amount: normalizedAmount,
       paymentMethodType: selectedMethod.type,
       paymentMethodDetails: methodDetails,
       requestDate: new Date().toISOString().split('T')[0],
@@ -2905,7 +3026,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: `notif-${Date.now()}`,
       userId: currentUser.id,
       title: 'Withdrawal Requested',
-      message: `Your manual withdrawal request for $${amount.toFixed(2)} via ${selectedMethod.type} has been submitted for admin processing.`,
+      message: `Your manual withdrawal request for $${normalizedAmount.toFixed(2)} via ${selectedMethod.type} has been submitted for admin processing.`,
       type: 'payment',
       date: new Date().toISOString().split('T')[0],
       read: false,
@@ -3709,6 +3830,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setCurrentUser,
         login,
         sendPasswordReset,
+        completePasswordReset,
         register,
         resendVerificationEmail,
         verifyEmailByToken,

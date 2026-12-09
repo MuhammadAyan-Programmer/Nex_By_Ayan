@@ -1,5 +1,5 @@
 import React from 'react';
-import { useApp } from '../../context/AppContext';
+import { useApp, MIN_WITHDRAWAL_AMOUNT } from '../../context/AppContext';
 import { UserTab } from './UserSidebar';
 import { Project } from '../../types';
 import {
@@ -140,7 +140,9 @@ export const UserDashboardHome: React.FC<UserDashboardHomeProps> = ({
             ${userBalance.availableBalance.toFixed(2)}
           </p>
           <span className="text-[11px] text-slate-400 font-medium mt-1 block">
-            Ready for manual withdrawal
+            {userBalance.availableBalance >= MIN_WITHDRAWAL_AMOUNT
+              ? `Ready to withdraw • Min $${MIN_WITHDRAWAL_AMOUNT.toFixed(2)}`
+              : `Min. $${MIN_WITHDRAWAL_AMOUNT.toFixed(2)} required to withdraw`}
           </span>
         </div>
 

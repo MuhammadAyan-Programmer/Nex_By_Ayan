@@ -4,6 +4,8 @@ import {
   createUserWithEmailAndPassword,
   sendEmailVerification,
   sendPasswordResetEmail,
+  confirmPasswordReset,
+  verifyPasswordResetCode,
   applyActionCode,
   checkActionCode,
   signInWithEmailAndPassword,
@@ -1260,9 +1262,17 @@ export async function firebaseSignUpAndSendVerification(
     let emailError: string | undefined;
 
     try {
-      await sendEmailVerification(user, {
-        url: window.location.origin,
-      });
+      try {
+        await sendEmailVerification(user, {
+          url: window.location.origin,
+        });
+      } catch (urlErr: any) {
+        if (urlErr?.code === 'auth/unauthorized-continue-uri' || urlErr?.code === 'auth/invalid-continue-uri') {
+          await sendEmailVerification(user);
+        } else {
+          throw urlErr;
+        }
+      }
       emailSent = true;
       console.log('[Firebase Auth] Built-in verification email sent immediately to:', normEmail);
     } catch (sendErr: any) {
@@ -1326,9 +1336,17 @@ export async function firebaseResendVerificationEmail(
       };
     }
 
-    await sendEmailVerification(targetUser, {
-      url: window.location.origin,
-    });
+    try {
+      await sendEmailVerification(targetUser, {
+        url: window.location.origin,
+      });
+    } catch (urlErr: any) {
+      if (urlErr?.code === 'auth/unauthorized-continue-uri' || urlErr?.code === 'auth/invalid-continue-uri') {
+        await sendEmailVerification(targetUser);
+      } else {
+        throw urlErr;
+      }
+    }
 
     return {
       success: true,
@@ -1519,10 +1537,44 @@ export async function firebaseEnsureUserAccount(
   }
 }
 
+function generateRandomSecretPassword(): string {
+  const bytes = new Uint8Array(24);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('') + 'Ax!9';
+}
+
+/**
+ * Ensures an existing Nexora contributor has a Firebase Authentication account before dispatching a reset link,
+ * so Firebase Email Enumeration Protection does not silently drop reset emails for legacy accounts.
+ */
+async function ensureFirebaseAuthRecordForReset(normEmail: string): Promise<void> {
+  try {
+    const secAuth = getSecondaryAuth();
+    await createUserWithEmailAndPassword(secAuth, normEmail, generateRandomSecretPassword());
+    await signOut(secAuth).catch(() => {});
+  } catch (err: any) {
+    // Expected for users already registered in Firebase Auth ('auth/email-already-in-use')
+    if (err?.code !== 'auth/email-already-in-use') {
+      console.warn('[Firebase Auth] Pre-reset enrollment notice:', err?.code || err?.message);
+    }
+  }
+}
+
 /**
  * Dispatches an official Firebase password reset email.
+ * Never passes an unallowlisted continueUrl (which triggers auth/unauthorized-continue-uri on Vercel/localhost),
+ * and ensures verified existing contributors are enrolled in Firebase Auth so reset emails are delivered.
  */
-export async function firebaseSendPasswordReset(email: string): Promise<{
+export async function firebaseSendPasswordReset(
+  email: string,
+  options?: { knownExistingContributor?: boolean }
+): Promise<{
   success: boolean;
   message: string;
   code?: string;
@@ -1532,12 +1584,17 @@ export async function firebaseSendPasswordReset(email: string): Promise<{
     return { success: false, message: 'Please enter your email address.' };
   }
   try {
-    await sendPasswordResetEmail(auth, normEmail, {
-      url: typeof window !== 'undefined' ? window.location.origin : 'https://nexoraworkforce-seven.vercel.app',
-    });
+    const isExistingContributor =
+      options?.knownExistingContributor || (await checkFirestoreEmailExists(normEmail));
+    if (isExistingContributor) {
+      await ensureFirebaseAuthRecordForReset(normEmail);
+    }
+
+    // Call without unallowlisted ActionCodeSettings URL so Firebase uses its authorized authDomain handler across all hosts
+    await sendPasswordResetEmail(auth, normEmail);
     return {
       success: true,
-      message: `If an account exists for ${normEmail}, a password reset link has been sent. Please check your inbox and spam folder.`,
+      message: `If an account exists for ${normEmail}, a password reset link has been sent. Please check your inbox and spam/junk folder.`,
     };
   } catch (err: any) {
     const code = err?.code as string | undefined;
@@ -1551,10 +1608,61 @@ export async function firebaseSendPasswordReset(email: string): Promise<{
         message: 'Too many reset requests. Please wait a few minutes and try again.',
       };
     }
+    if (code === 'auth/network-request-failed') {
+      return {
+        success: false,
+        code,
+        message: 'Network error while sending reset email. Please check your connection and try again.',
+      };
+    }
     return {
       success: false,
       code,
       message: err?.message || 'Unable to send password reset email right now.',
+    };
+  }
+}
+
+/**
+ * Completes a Firebase password reset using an out-of-band oobCode and returns the verified email.
+ */
+export async function firebaseConfirmPasswordResetWithCode(
+  oobCode: string,
+  newPassword: string
+): Promise<{
+  success: boolean;
+  email?: string;
+  message: string;
+  code?: string;
+}> {
+  try {
+    const verifiedEmail = await verifyPasswordResetCode(auth, oobCode.trim());
+    await confirmPasswordReset(auth, oobCode.trim(), newPassword);
+    return {
+      success: true,
+      email: verifiedEmail.trim().toLowerCase(),
+      message: 'Your password has been updated! You can now log in with your new password.',
+    };
+  } catch (err: any) {
+    const code = err?.code as string | undefined;
+    if (code === 'auth/expired-action-code' || code === 'auth/invalid-action-code') {
+      return {
+        success: false,
+        code,
+        message: 'This password reset link is invalid or has expired. Please request a new one.',
+      };
+    }
+    if (code === 'auth/weak-password') {
+      return {
+        success: false,
+        code,
+        message: 'Password must be at least 6 characters long.',
+      };
+    }
+    return {
+      success: false,
+      code,
+      message: err?.message || 'Unable to reset password with this link.',
     };
   }
 }

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useApp } from '../../context/AppContext';
+import { useApp, MIN_WITHDRAWAL_AMOUNT } from '../../context/AppContext';
 import { WithdrawalStatus } from '../../types';
 import { Badge } from '../common/Badge';
 import {
@@ -161,7 +161,8 @@ export const AdminPaymentsView: React.FC<AdminPaymentsViewProps> = ({
               MANUAL WITHDRAWAL QUEUE (SECTION 38.9)
             </span>
             <span className="text-xs text-slate-500">
-              Admin transfers funds manually via gateway, then marks status as Paid.
+              Min. withdrawal: ${MIN_WITHDRAWAL_AMOUNT.toFixed(2)} • Admin transfers funds manually via
+              gateway, then marks status as Paid.
             </span>
           </div>
 

@@ -610,3 +610,181 @@ Nexora Workforce`;
   return { sent: false, skipped: true };
 }
 
+export interface SendPasswordResetEmailOptions {
+  toEmail: string;
+  recipientName?: string;
+  resetToken: string;
+  expiresAt: number;
+  reqHost?: string;
+  reqProtocol?: string;
+}
+
+export function buildPasswordResetUrl(token: string, reqProtocol?: string, reqHost?: string): string {
+  let base = '';
+  if (reqHost) {
+    const proto = reqProtocol || 'https';
+    base = `${proto}://${reqHost}`;
+  } else if (process.env.APP_URL) {
+    base = process.env.APP_URL;
+  } else if (process.env.VERCEL_URL) {
+    base = `https://${process.env.VERCEL_URL}`;
+  } else {
+    base = 'https://nexoraworkforce-seven.vercel.app';
+  }
+  const cleanBase = base.replace(/\/+$/, '');
+  return `${cleanBase}/?resetToken=${encodeURIComponent(token)}`;
+}
+
+/**
+ * Sends a password reset email when an SMTP / Resend / Brevo provider is configured.
+ */
+export async function sendPasswordResetEmailViaServer(
+  options: SendPasswordResetEmailOptions
+): Promise<{ success: boolean; provider?: string; error?: string; skipped?: boolean }> {
+  const { toEmail, recipientName, resetToken, expiresAt, reqHost, reqProtocol } = options;
+  const resetUrl = buildPasswordResetUrl(resetToken, reqProtocol, reqHost);
+  const name = recipientName?.trim() || 'Contributor';
+  const expiryMinutes = Math.max(1, Math.round((expiresAt - Date.now()) / 60000));
+
+  const subject = 'Reset your Nexora Workforce password';
+  const textBody = `Hello ${name},
+
+We received a request to reset the password for your Nexora Workforce account (${toEmail}).
+
+Click the link below to set a new password:
+${resetUrl}
+
+This link expires in ${expiryMinutes} minutes and can only be used once.
+If you did not request a password reset, you can safely ignore this email.
+
+Nexora Workforce`;
+
+  const htmlBody = `<!DOCTYPE html>
+<html lang="en">
+<body style="margin: 0; padding: 0; background-color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; color: #1e293b;">
+  <table width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color: #f1f5f9; padding: 30px 15px;">
+    <tr>
+      <td align="center">
+        <table width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width: 560px; background-color: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #e2e8f0;">
+          <tr>
+            <td style="background-color: #0f172a; padding: 24px 32px;">
+              <div style="font-size: 20px; font-weight: 800; color: #ffffff;">Nexora <span style="color: #60a5fa;">Workforce</span></div>
+              <div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">Password Reset Request</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 32px;">
+              <h1 style="margin: 0 0 14px 0; font-size: 20px; font-weight: 800; color: #0f172a;">Reset your password</h1>
+              <p style="margin: 0 0 16px 0; font-size: 14px; line-height: 1.6; color: #334155;">Hello <strong>${name}</strong>,</p>
+              <p style="margin: 0 0 24px 0; font-size: 14px; line-height: 1.6; color: #475569;">
+                Use the button below to choose a new password for your Nexora Workforce account. This link expires in <strong>${expiryMinutes} minutes</strong> and works once.
+              </p>
+              <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin: 24px 0;">
+                <tr>
+                  <td align="center">
+                    <a href="${resetUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #4f46e5; color: #ffffff; text-decoration: none; font-size: 14px; font-weight: 700; padding: 13px 28px; border-radius: 10px;">
+                      Reset Password
+                    </a>
+                  </td>
+                </tr>
+              </table>
+              <p style="margin: 18px 0 6px 0; font-size: 12px; color: #64748b;">Or copy and paste this link:</p>
+              <p style="margin: 0; font-size: 11px; word-break: break-all; background: #f8fafc; padding: 10px 12px; border-radius: 8px; border: 1px solid #e2e8f0; font-family: monospace;">
+                <a href="${resetUrl}" style="color: #4f46e5;">${resetUrl}</a>
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  const stored = getStoredEmailConfig();
+
+  const resendKey = stored?.resendApiKey || process.env.RESEND_API_KEY;
+  if (resendKey) {
+    try {
+      const fromAddr = stored?.smtpFrom || process.env.SMTP_FROM || 'Nexora Workforce <onboarding@resend.dev>';
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey.trim()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: fromAddr,
+          to: [toEmail],
+          subject,
+          text: textBody,
+          html: htmlBody,
+        }),
+      });
+      if (res.ok) return { success: true, provider: 'Resend' };
+    } catch (err: any) {
+      return { success: false, error: err?.message };
+    }
+  }
+
+  const brevoKey = stored?.brevoApiKey || process.env.BREVO_API_KEY;
+  if (brevoKey) {
+    try {
+      const senderEmail = stored?.smtpUser || process.env.SMTP_USER || process.env.ADMIN_EMAIL || 'verify@nexora.work';
+      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: {
+          'api-key': brevoKey.trim(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          sender: { name: 'Nexora Workforce', email: senderEmail },
+          to: [{ email: toEmail, name }],
+          subject,
+          textContent: textBody,
+          htmlContent: htmlBody,
+        }),
+      });
+      if (res.ok) return { success: true, provider: 'Brevo' };
+    } catch (err: any) {
+      return { success: false, error: err?.message };
+    }
+  }
+
+  const smtpUser = stored?.gmailUser || stored?.smtpUser || process.env.SMTP_USER || process.env.GMAIL_USER;
+  const smtpPass = stored?.gmailAppPassword || stored?.smtpPass || process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD;
+  const isGmail = stored?.provider === 'gmail' || (!stored?.smtpHost && Boolean(smtpUser?.toLowerCase().endsWith('@gmail.com')));
+  const smtpHost = stored?.smtpHost || process.env.SMTP_HOST || (isGmail ? 'smtp.gmail.com' : undefined);
+  const smtpPort = stored?.smtpPort || (process.env.SMTP_PORT ? Number(process.env.SMTP_PORT) : 587);
+  const smtpSecure = stored?.smtpSecure ?? (process.env.SMTP_SECURE === 'true' || smtpPort === 465);
+
+  if (smtpUser && smtpPass) {
+    try {
+      const transporter = isGmail
+        ? nodemailer.createTransport({
+            service: 'gmail',
+            auth: { user: smtpUser, pass: smtpPass.replace(/\s+/g, '') },
+          })
+        : nodemailer.createTransport({
+            host: smtpHost,
+            port: smtpPort,
+            secure: smtpSecure,
+            auth: { user: smtpUser, pass: smtpPass },
+          });
+
+      const fromAddress = stored?.smtpFrom || process.env.SMTP_FROM || `Nexora Workforce <${smtpUser}>`;
+      await transporter.sendMail({
+        from: fromAddress,
+        to: toEmail,
+        subject,
+        text: textBody,
+        html: htmlBody,
+      });
+      return { success: true, provider: isGmail ? 'Gmail SMTP' : 'Custom SMTP' };
+    } catch (err: any) {
+      return { success: false, error: err?.message };
+    }
+  }
+
+  return { success: false, skipped: true };
+}

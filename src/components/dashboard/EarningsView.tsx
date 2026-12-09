@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useApp } from '../../context/AppContext';
+import { useApp, MIN_WITHDRAWAL_AMOUNT } from '../../context/AppContext';
 import { Badge } from '../common/Badge';
 import {
   Wallet,
@@ -30,7 +30,7 @@ export const EarningsView: React.FC<EarningsViewProps> = ({ onNavigate }) => {
   } = useApp();
 
   const [isWithdrawModalOpen, setIsWithdrawModalOpen] = useState(false);
-  const [withdrawAmount, setWithdrawAmount] = useState<string>('250.00');
+  const [withdrawAmount, setWithdrawAmount] = useState<string>(MIN_WITHDRAWAL_AMOUNT.toFixed(2));
   const [selectedMethodId, setSelectedMethodId] = useState<string>(
     paymentMethods.find((pm) => pm.isPrimary)?.id || paymentMethods[0]?.id || ''
   );
@@ -58,8 +58,20 @@ export const EarningsView: React.FC<EarningsViewProps> = ({ onNavigate }) => {
     setWithdrawSuccess(null);
 
     const amount = parseFloat(withdrawAmount);
-    if (isNaN(amount)) {
+    if (!Number.isFinite(amount)) {
       setWithdrawError('Please enter a valid numeric amount.');
+      return;
+    }
+
+    if (Math.round(amount * 100) < MIN_WITHDRAWAL_AMOUNT * 100) {
+      setWithdrawError(`Minimum withdrawal amount is $${MIN_WITHDRAWAL_AMOUNT.toFixed(2)}.`);
+      return;
+    }
+
+    if (Math.round(userBalance.availableBalance * 100) < MIN_WITHDRAWAL_AMOUNT * 100) {
+      setWithdrawError(
+        `Minimum withdrawal limit is $${MIN_WITHDRAWAL_AMOUNT.toFixed(2)}. Available balance: $${userBalance.availableBalance.toFixed(2)}.`
+      );
       return;
     }
 
@@ -105,8 +117,17 @@ export const EarningsView: React.FC<EarningsViewProps> = ({ onNavigate }) => {
             onClick={() => {
               setWithdrawError(null);
               setWithdrawSuccess(null);
-              if (myPaymentMethods.length > 0 && !selectedMethodId) {
-                setSelectedMethodId(myPaymentMethods[0].id);
+              setWithdrawAmount(
+                userBalance.availableBalance >= MIN_WITHDRAWAL_AMOUNT
+                  ? userBalance.availableBalance.toFixed(2)
+                  : MIN_WITHDRAWAL_AMOUNT.toFixed(2)
+              );
+              if (
+                myPaymentMethods.length > 0 &&
+                (!selectedMethodId || !myPaymentMethods.some((pm) => pm.id === selectedMethodId))
+              ) {
+                const primary = myPaymentMethods.find((pm) => pm.isPrimary) || myPaymentMethods[0];
+                setSelectedMethodId(primary.id);
               }
               setIsWithdrawModalOpen(true);
             }}
@@ -145,7 +166,11 @@ export const EarningsView: React.FC<EarningsViewProps> = ({ onNavigate }) => {
             <span className="text-2xl font-bold text-emerald-700">
               ${userBalance.availableBalance.toFixed(2)}
             </span>
-            <span className="text-[10px] text-emerald-600 block mt-1">Ready to withdraw</span>
+            <span className="text-[10px] text-emerald-600 block mt-1">
+              {userBalance.availableBalance >= MIN_WITHDRAWAL_AMOUNT
+                ? `Ready to withdraw • Min $${MIN_WITHDRAWAL_AMOUNT.toFixed(2)}`
+                : `Min. $${MIN_WITHDRAWAL_AMOUNT.toFixed(2)} required to withdraw`}
+            </span>
           </div>
 
           <div className="p-3.5 bg-slate-50 rounded-lg border border-slate-100">
@@ -338,6 +363,20 @@ export const EarningsView: React.FC<EarningsViewProps> = ({ onNavigate }) => {
                   </span>
                 </div>
 
+                {userBalance.availableBalance < MIN_WITHDRAWAL_AMOUNT && (
+                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                    <span>
+                      Minimum withdrawal limit is{' '}
+                      <strong>${MIN_WITHDRAWAL_AMOUNT.toFixed(2)}</strong>. You need{' '}
+                      <strong>
+                        ${Math.max(0, MIN_WITHDRAWAL_AMOUNT - userBalance.availableBalance).toFixed(2)}
+                      </strong>{' '}
+                      more in available balance to submit a request.
+                    </span>
+                  </div>
+                )}
+
                 {withdrawError && (
                   <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 flex items-center gap-1.5">
                     <AlertCircle className="w-4 h-4 shrink-0" />
@@ -355,16 +394,23 @@ export const EarningsView: React.FC<EarningsViewProps> = ({ onNavigate }) => {
                     <input
                       type="number"
                       step="0.01"
-                      min="1"
-                      max={userBalance.availableBalance}
+                      min={MIN_WITHDRAWAL_AMOUNT}
+                      max={
+                        userBalance.availableBalance >= MIN_WITHDRAWAL_AMOUNT
+                          ? userBalance.availableBalance
+                          : undefined
+                      }
                       required
                       value={withdrawAmount}
-                      onChange={(e) => setWithdrawAmount(e.target.value)}
+                      onChange={(e) => {
+                        setWithdrawAmount(e.target.value);
+                        if (withdrawError) setWithdrawError(null);
+                      }}
                       className="w-full pl-8 pr-3 py-2 text-sm font-semibold border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
-                  <div className="flex justify-between items-center text-[11px] text-slate-400 mt-1">
-                    <span>Min: $1.00</span>
+                  <div className="flex justify-between items-center text-[11px] text-slate-500 mt-1">
+                    <span className="font-medium">Min: ${MIN_WITHDRAWAL_AMOUNT.toFixed(2)}</span>
                     <button
                       type="button"
                       onClick={() => setWithdrawAmount(userBalance.availableBalance.toFixed(2))}
@@ -431,7 +477,10 @@ export const EarningsView: React.FC<EarningsViewProps> = ({ onNavigate }) => {
                   </button>
                   <button
                     type="submit"
-                    disabled={userBalance.availableBalance <= 0 || myPaymentMethods.length === 0}
+                    disabled={
+                      userBalance.availableBalance < MIN_WITHDRAWAL_AMOUNT ||
+                      myPaymentMethods.length === 0
+                    }
                     className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg shadow-sm transition-colors flex items-center gap-1.5"
                   >
                     Submit Withdrawal Request

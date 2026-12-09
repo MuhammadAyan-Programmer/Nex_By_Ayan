@@ -44,7 +44,9 @@ const AppContent: React.FC = () => {
 
   // Auth & Project Modals
   const [isAuthOpen, setIsAuthOpen] = useState(false);
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authMode, setAuthMode] = useState<'login' | 'register' | 'forgot' | 'reset'>('login');
+  const [resetToken, setResetToken] = useState<string | undefined>(undefined);
+  const [resetSource, setResetSource] = useState<'server' | 'firebase'>('server');
   const [selectedProjectForDetails, setSelectedProjectForDetails] = useState<Project | null>(null);
   const [selectedProjectForApp, setSelectedProjectForApp] = useState<Project | null>(null);
   const [isEmailVerifyOpen, setIsEmailVerifyOpen] = useState(false);
@@ -84,11 +86,36 @@ const AppContent: React.FC = () => {
     }
   }, [currentUser, ndaStatus?.enforcementEnabled, ndaStatus?.requiresSignature]);
 
-  // Check URL query param or hash for email verification links (?verifyToken=... or #verify=...)
+  // Check URL query param or hash for password reset or email verification links
   React.useEffect(() => {
     try {
       const searchParams = new URLSearchParams(window.location.search);
+      const modeParam = searchParams.get('mode');
       const oobCode = searchParams.get('oobCode');
+      const resetTokenParam = searchParams.get('resetToken');
+
+      if (resetTokenParam) {
+        setResetToken(resetTokenParam.trim());
+        setResetSource('server');
+        setAuthMode('reset');
+        setIsAuthOpen(true);
+        if (window.history.replaceState) {
+          window.history.replaceState({}, document.title, window.location.pathname);
+        }
+        return;
+      }
+
+      if (modeParam === 'resetPassword' && oobCode) {
+        setResetToken(oobCode.trim());
+        setResetSource('firebase');
+        setAuthMode('reset');
+        setIsAuthOpen(true);
+        if (window.history.replaceState) {
+          window.history.replaceState({}, document.title, window.location.pathname);
+        }
+        return;
+      }
+
       const tokenFromQuery =
         oobCode ||
         searchParams.get('verifyToken') ||
@@ -201,6 +228,8 @@ const AppContent: React.FC = () => {
         <AuthModal
           isOpen={isAuthOpen}
           initialMode={authMode}
+          resetToken={resetToken}
+          resetSource={resetSource}
           onClose={() => setIsAuthOpen(false)}
           onOpenVerification={(data) => {
             setVerificationModal({

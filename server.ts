@@ -23,6 +23,7 @@ import type {
 } from './server/db.ts';
 import {
   sendVerificationEmail,
+  sendPasswordResetEmailViaServer,
   sendNdaCopyEmail,
   getSafeEmailConfig,
   saveStoredEmailConfig,
@@ -1225,6 +1226,133 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
     return res.status(500).json({
       success: false,
       message: 'Unable to complete registration. Please try again.',
+    });
+  }
+});
+
+const forgotPasswordRateMap = new Map<string, number[]>();
+
+// POST /api/auth/forgot-password - Look up contributor (DB or Firestore) & send server reset email if configured
+apiRouter.post('/auth/forgot-password', async (req: Request, res: Response) => {
+  try {
+    const rawEmail = req.body?.email;
+    if (!rawEmail || typeof rawEmail !== 'string' || !rawEmail.includes('@')) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter a valid email address.',
+      });
+    }
+    const normalizedEmail = rawEmail.trim().toLowerCase();
+
+    // Simple per-email sliding window rate limit (max 5 requests per 5 minutes)
+    const now = Date.now();
+    const recent = (forgotPasswordRateMap.get(normalizedEmail) || []).filter((ts) => now - ts < 5 * 60 * 1000);
+    if (recent.length >= 5) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many reset requests. Please wait a few minutes and try again.',
+      });
+    }
+    recent.push(now);
+    forgotPasswordRateMap.set(normalizedEmail, recent);
+
+    if (normalizedEmail === CANONICAL_ADMIN_EMAIL.toLowerCase()) {
+      return res.json({
+        success: true,
+        existsInNexora: false,
+        isAdmin: true,
+        serverEmailSent: false,
+      });
+    }
+
+    let user = await db.getUserByEmail(normalizedEmail);
+    if (!user) {
+      const fbProfile = await fetchFirestoreUserByEmail(normalizedEmail);
+      if (fbProfile) {
+        user = await db.upsertUser({
+          ...fbProfile,
+          email: normalizedEmail,
+          approvalStatus: fbProfile.approvalStatus || 'approved',
+          isEmailVerified: fbProfile.isEmailVerified ?? true,
+          emailVerified: fbProfile.emailVerified ?? true,
+        });
+      }
+    }
+
+    if (!user || user.role === 'admin' || user.status === 'suspended') {
+      return res.json({
+        success: true,
+        existsInNexora: false,
+        serverEmailSent: false,
+      });
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const expiresAt = Date.now() + 30 * 60 * 1000;
+    await db.setPasswordResetToken(user.id, tokenHash, expiresAt);
+
+    const reqProto =
+      typeof req.headers['x-forwarded-proto'] === 'string'
+        ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+        : req.protocol;
+    const reqHost =
+      (typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host'].split(',')[0].trim()
+        : req.get('host')) || undefined;
+
+    const emailRes = await sendPasswordResetEmailViaServer({
+      toEmail: normalizedEmail,
+      recipientName: `${user.firstName || ''} ${user.lastName || ''}`.trim() || 'Contributor',
+      resetToken: rawToken,
+      expiresAt,
+      reqHost,
+      reqProtocol: reqProto,
+    });
+
+    return res.json({
+      success: true,
+      existsInNexora: true,
+      serverEmailSent: emailRes.success,
+      serverEmailProvider: emailRes.provider,
+    });
+  } catch (err: any) {
+    console.error('[Auth] Forgot password error:', err);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to process password reset right now. Please try again.',
+    });
+  }
+});
+
+// POST /api/auth/reset-password - Complete server-token password reset
+apiRouter.post('/auth/reset-password', async (req: Request, res: Response) => {
+  try {
+    const { token, newPassword } = req.body || {};
+    if (!token || typeof token !== 'string' || token.trim().length < 16) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid or missing password reset token.',
+      });
+    }
+    const cleanPass = String(newPassword || '');
+    if (cleanPass.trim().length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: 'Password must be at least 6 characters long.',
+      });
+    }
+    const tokenHash = crypto.createHash('sha256').update(token.trim()).digest('hex');
+    const result = await db.consumePasswordResetToken(tokenHash, hashPassword(cleanPass));
+    if (!result.success) {
+      return res.status(result.code === 'FORBIDDEN' ? 403 : 400).json(result);
+    }
+    return res.json(result);
+  } catch (err: any) {
+    console.error('[Auth] Reset password error:', err);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to update password. Please try again.',
     });
   }
 });

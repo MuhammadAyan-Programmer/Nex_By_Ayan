@@ -1,5 +1,33 @@
 [
   {
+    "id": "usr-84689",
+    "firstName": "Chidinma",
+    "lastName": "Chikwendu",
+    "email": "chidinmacchikwendu@gmail.com",
+    "password": "",
+    "phone": "+2348076275725",
+    "country": "Nigeria",
+    "languages": [
+      "Arabic",
+      "English"
+    ],
+    "languageProficiency": {},
+    "skills": [],
+    "experience": "Independent Contributor",
+    "role": "contributor",
+    "isEmailVerified": true,
+    "approvalStatus": "approved",
+    "profileStatus": "Complete",
+    "avatar": "CC",
+    "status": "active",
+    "createdAt": "2026-10-17",
+    "nda_signed_version": null,
+    "nda_signed_at": null,
+    "emailVerified": true,
+    "resetTokenHash": "5fc66d35cc442b69ed27fa5372b9f94ef4cd69fd2f391787866612d9c2c5003f",
+    "resetTokenExpiresAt": 1796806712756
+  },
+  {
     "id": "usr-88061",
     "firstName": "Ayan",
     "lastName": "Khalid",
@@ -242,7 +270,7 @@
     "firstName": "Admin",
     "lastName": "Nexora",
     "email": "admin@nexora.ai",
-    "password": "d9742d966fd128418bdd5a59ece0f20f:6ee1e9ebde7b300c64e776375cc9acc95cbb9fd6736ff0dd8f01630ad1a2b7bb5d3b324fc01e613600dac0a6b0319001c5ef7c22786749c6a58ca048843c27b0",
+    "password": "b89c41ffb6c5fdfe8c501abe974a7e76:326948dbf69cae22bf94f7a143f7d94604a23070074b4ea25b91e9cf2965194dd814e446869eb622df58cdb5653ce6f552392424404ab58a419a3a33612f14d0",
     "role": "admin",
     "isEmailVerified": true,
     "profileStatus": "Complete",

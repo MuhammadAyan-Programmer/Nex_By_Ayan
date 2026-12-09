@@ -36,6 +36,8 @@ export interface StoredUser {
   verificationToken?: string;
   verificationTokenExpiresAt?: number;
   requiresEmailVerification?: boolean;
+  resetTokenHash?: string;
+  resetTokenExpiresAt?: number;
   nda_signed_version?: string | null;
   nda_signed_at?: string | null;
 }
@@ -790,6 +792,12 @@ class DatabaseService {
           ALTER TABLE users ADD COLUMN nda_signed_at TEXT;
         EXCEPTION WHEN duplicate_column THEN END;
         BEGIN
+          ALTER TABLE users ADD COLUMN reset_token_hash TEXT;
+        EXCEPTION WHEN duplicate_column THEN END;
+        BEGIN
+          ALTER TABLE users ADD COLUMN reset_token_expires_at BIGINT;
+        EXCEPTION WHEN duplicate_column THEN END;
+        BEGIN
           ALTER TABLE nda_settings ADD COLUMN nda_enforcement_enabled BOOLEAN NOT NULL DEFAULT false;
         EXCEPTION WHEN duplicate_column THEN END;
       END $$;
@@ -946,6 +954,8 @@ class DatabaseService {
         approvalDate: r.approval_date,
         rejectionReason: r.rejection_reason,
         createdAt: r.created_at,
+        resetTokenHash: r.reset_token_hash || undefined,
+        resetTokenExpiresAt: r.reset_token_expires_at ? Number(r.reset_token_expires_at) : undefined,
         nda_signed_version: r.nda_signed_version || null,
         nda_signed_at: r.nda_signed_at || null,
       }));
@@ -1597,6 +1607,91 @@ class DatabaseService {
       user: safeUser as StoredUser,
       email: user.email,
       message: 'Your email has been successfully verified!',
+    };
+  }
+
+  public async setPasswordResetToken(
+    userId: string,
+    tokenHash: string,
+    expiresAt: number
+  ): Promise<boolean> {
+    const user = await this.getUserById(userId);
+    if (!user) return false;
+    user.resetTokenHash = tokenHash;
+    user.resetTokenExpiresAt = expiresAt;
+    if (this.isPostgres && this.pool) {
+      try {
+        await this.pool.query(
+          'UPDATE users SET reset_token_hash = $1, reset_token_expires_at = $2 WHERE id = $3',
+          [tokenHash, expiresAt, userId]
+        );
+      } catch (err) {
+        console.error('[DB] setPasswordResetToken SQL error:', err);
+      }
+    }
+    this.saveAll();
+    return true;
+  }
+
+  public async consumePasswordResetToken(
+    tokenHash: string,
+    hashedPassword: string
+  ): Promise<{
+    success: boolean;
+    code?: string;
+    message: string;
+    email?: string;
+  }> {
+    if (!tokenHash) {
+      return { success: false, code: 'INVALID_TOKEN', message: 'Reset token is required.' };
+    }
+    const user = this.usersCache.find((u) => u.resetTokenHash === tokenHash);
+    if (!user) {
+      return {
+        success: false,
+        code: 'INVALID_TOKEN',
+        message: 'This password reset link is invalid or has already been used.',
+      };
+    }
+    if (user.role === 'admin') {
+      return {
+        success: false,
+        code: 'FORBIDDEN',
+        message: 'Administrator password cannot be reset via this link.',
+      };
+    }
+    if (!user.resetTokenExpiresAt || Date.now() > user.resetTokenExpiresAt) {
+      user.resetTokenHash = undefined;
+      user.resetTokenExpiresAt = undefined;
+      this.saveAll();
+      return {
+        success: false,
+        code: 'TOKEN_EXPIRED',
+        message: 'This password reset link has expired. Please request a new one.',
+      };
+    }
+
+    user.password = hashedPassword;
+    user.resetTokenHash = undefined;
+    user.resetTokenExpiresAt = undefined;
+    user.isEmailVerified = true;
+    user.emailVerified = true;
+
+    if (this.isPostgres && this.pool) {
+      try {
+        await this.pool.query(
+          'UPDATE users SET password = $1, reset_token_hash = NULL, reset_token_expires_at = NULL, is_email_verified = true WHERE id = $2',
+          [hashedPassword, user.id]
+        );
+      } catch (err) {
+        console.error('[DB] consumePasswordResetToken SQL error:', err);
+      }
+    }
+    this.saveAll();
+    return {
+      success: true,
+      email: user.email,
+      message: 'Your password has been reset successfully. You can now log in.',
     };
   }
 
