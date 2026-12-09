@@ -305,6 +305,7 @@ export interface NdaVersion {
 }
 
 export interface NdaStatusInfo {
+  enforcementEnabled?: boolean;
   requiresSignature: boolean;
   signed?: boolean;
   exempt: boolean;
@@ -312,7 +313,6 @@ export interface NdaStatusInfo {
   signedVersion: string | null;
   signedAt: string | null;
   needsReSign: boolean;
-  requireAdminNda?: boolean;
   latestSignatureId?: string;
 }
 
@@ -328,9 +328,18 @@ export interface NdaPrefillData {
 }
 
 export interface NdaSettings {
-  require_admin_nda: boolean;
+  nda_enforcement_enabled: boolean;
   updated_at?: string;
   updated_by?: string;
+}
+
+export interface NdaSettingAuditEntry {
+  id: string;
+  admin_id: string;
+  old_value: boolean;
+  new_value: boolean;
+  timestamp: string;
+  ip: string;
 }
 
 export interface NdaSignPayload {
@@ -401,6 +410,8 @@ export interface AdminNdaOverviewResponse {
     unsignedCount: number;
     needsResignCount: number;
     exemptCount: number;
+    willRequireSignatureCount?: number;
   };
   users: AdminNdaUserRow[];
+  auditLogs?: NdaSettingAuditEntry[];
 }

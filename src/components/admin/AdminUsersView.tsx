@@ -22,6 +22,7 @@ import {
   Clock,
   UserCheck,
   UserX,
+  KeyRound,
 } from 'lucide-react';
 
 interface AdminUsersViewProps {
@@ -34,6 +35,8 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ initialSubTab = 
     approveUser,
     rejectUser,
     setUserApprovalStatus,
+    adminResetUserPassword,
+    sendPasswordReset,
     toggleUserStatus,
     deleteUser,
     purgeTempUsers,
@@ -57,6 +60,9 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ initialSubTab = 
   const [purgeSuccess, setPurgeSuccess] = useState(false);
   const [copiedUid, setCopiedUid] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ message: string; type: 'success' | 'reject' | 'info' } | null>(null);
+  const [tempPasswordInput, setTempPasswordInput] = useState('');
+  const [passwordActionLoading, setPasswordActionLoading] = useState(false);
+  const [passwordActionNotice, setPasswordActionNotice] = useState<{ success: boolean; text: string } | null>(null);
 
   // Statistics & KPIs
   const totalUsers = users.length;
@@ -621,7 +627,11 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ initialSubTab = 
                           {/* View Details */}
                           <button
                             type="button"
-                            onClick={() => setSelectedUser(u)}
+                            onClick={() => {
+                              setSelectedUser(u);
+                              setTempPasswordInput('');
+                              setPasswordActionNotice(null);
+                            }}
                             className="px-2 py-1 text-xs font-semibold text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded transition-colors flex items-center gap-1 cursor-pointer"
                             title="View complete user details"
                           >
@@ -887,6 +897,71 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({ initialSubTab = 
                     Open CV <ExternalLink className="w-3 h-3" />
                   </a>
                 </div>
+              </div>
+            )}
+
+            {/* Login Access & Password Recovery (Admin Support Tool) */}
+            {selectedUser.role !== 'admin' && (
+              <div className="p-3.5 bg-indigo-50/70 border border-indigo-200 rounded-xl text-xs space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-indigo-950 flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-indigo-600" />
+                    Login Access & Password Recovery
+                  </span>
+                  <button
+                    type="button"
+                    disabled={passwordActionLoading}
+                    onClick={async () => {
+                      setPasswordActionLoading(true);
+                      setPasswordActionNotice(null);
+                      const res = await sendPasswordReset(selectedUser.email);
+                      setPasswordActionLoading(false);
+                      setPasswordActionNotice({ success: res.success, text: res.message });
+                    }}
+                    className="px-2.5 py-1 bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-300 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    Send Reset Email
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={tempPasswordInput}
+                    onChange={(e) => setTempPasswordInput(e.target.value)}
+                    placeholder="Set temporary password (min 6 chars)"
+                    className="flex-1 px-2.5 py-1.5 text-xs bg-white border border-indigo-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={passwordActionLoading || tempPasswordInput.trim().length < 6}
+                    onClick={async () => {
+                      setPasswordActionLoading(true);
+                      setPasswordActionNotice(null);
+                      const res = await adminResetUserPassword(
+                        selectedUser.id,
+                        selectedUser.email,
+                        tempPasswordInput
+                      );
+                      setPasswordActionLoading(false);
+                      setPasswordActionNotice({ success: res.success, text: res.message });
+                      if (res.success) setTempPasswordInput('');
+                    }}
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg text-xs transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    Set Password
+                  </button>
+                </div>
+                {passwordActionNotice && (
+                  <p
+                    className={`text-[11px] leading-relaxed p-2 rounded-lg border ${
+                      passwordActionNotice.success
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : 'bg-rose-50 text-rose-800 border-rose-200'
+                    }`}
+                  >
+                    {passwordActionNotice.text}
+                  </p>
+                )}
               </div>
             )}
 

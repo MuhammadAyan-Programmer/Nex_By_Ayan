@@ -845,62 +845,64 @@ export const UserProfileView: React.FC = () => {
         </div>
       </form>
 
-      {/* My NDA & Confidentiality Agreement Section */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-2xs space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div className="p-2.5 rounded-xl bg-purple-50 text-purple-700 border border-purple-200 shrink-0">
-              <Shield className="w-5 h-5" />
+      {/* My NDA & Confidentiality Agreement Section (hidden when NDA enforcement is OFF) */}
+      {ndaStatus?.enforcementEnabled && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-2xs space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-xl bg-purple-50 text-purple-700 border border-purple-200 shrink-0">
+                <Shield className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  My NDA &amp; Confidentiality Agreement
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {ndaStatus?.exempt
+                    ? 'Administrator account exempt from mandatory NDA execution.'
+                    : currentUser.nda_signed_version || ndaStatus?.signedVersion
+                    ? `Signed Contributor NDA v${ndaStatus?.signedVersion || currentUser.nda_signed_version}${
+                        ndaStatus?.signedAt || currentUser.nda_signed_at
+                          ? ` on ${new Date(
+                              String(ndaStatus?.signedAt || currentUser.nda_signed_at)
+                            ).toUTCString()}`
+                          : ''
+                      }.`
+                    : 'Pending mandatory Contributor NDA execution.'}
+                </p>
+              </div>
             </div>
-            <div>
-              <h2 className="text-base font-bold text-slate-900">
-                My NDA &amp; Confidentiality Agreement
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                {ndaStatus?.exempt
-                  ? 'Administrator account exempt from mandatory NDA execution.'
-                  : currentUser.nda_signed_version || ndaStatus?.signedVersion
-                  ? `Signed Contributor NDA v${ndaStatus?.signedVersion || currentUser.nda_signed_version}${
-                      ndaStatus?.signedAt || currentUser.nda_signed_at
-                        ? ` on ${new Date(
-                            String(ndaStatus?.signedAt || currentUser.nda_signed_at)
-                          ).toUTCString()}`
-                        : ''
-                    }.`
-                  : 'Pending mandatory Contributor NDA execution.'}
-              </p>
-            </div>
+
+            {(currentUser.nda_signed_version || ndaStatus?.signedVersion) && (
+              <button
+                type="button"
+                disabled={downloadingNdaPdf}
+                onClick={async () => {
+                  setDownloadingNdaPdf(true);
+                  setNdaDownloadError(null);
+                  try {
+                    await downloadMyNdaPdf();
+                  } catch (err: any) {
+                    setNdaDownloadError(err?.message || 'Unable to download NDA PDF.');
+                  } finally {
+                    setDownloadingNdaPdf(false);
+                  }
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded-xl transition-colors cursor-pointer disabled:opacity-50 self-start sm:self-center"
+              >
+                <Download className="w-4 h-4" />
+                <span>{downloadingNdaPdf ? 'Downloading...' : 'Download Signed NDA (PDF)'}</span>
+              </button>
+            )}
           </div>
 
-          {(currentUser.nda_signed_version || ndaStatus?.signedVersion) && (
-            <button
-              type="button"
-              disabled={downloadingNdaPdf}
-              onClick={async () => {
-                setDownloadingNdaPdf(true);
-                setNdaDownloadError(null);
-                try {
-                  await downloadMyNdaPdf();
-                } catch (err: any) {
-                  setNdaDownloadError(err?.message || 'Unable to download NDA PDF.');
-                } finally {
-                  setDownloadingNdaPdf(false);
-                }
-              }}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded-xl transition-colors cursor-pointer disabled:opacity-50 self-start sm:self-center"
-            >
-              <Download className="w-4 h-4" />
-              <span>{downloadingNdaPdf ? 'Downloading...' : 'Download Signed NDA (PDF)'}</span>
-            </button>
+          {ndaDownloadError && (
+            <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700">
+              {ndaDownloadError}
+            </div>
           )}
         </div>
-
-        {ndaDownloadError && (
-          <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700">
-            {ndaDownloadError}
-          </div>
-        )}
-      </div>
+      )}
     </div>
   );
 };

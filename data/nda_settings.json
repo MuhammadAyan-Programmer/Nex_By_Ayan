@@ -1,5 +1,5 @@
 {
-  "require_admin_nda": false,
+  "nda_enforcement_enabled": false,
   "updated_at": "2026-12-07T17:01:57.272Z",
   "updated_by": "system"
 }

@@ -69,6 +69,10 @@ import {
   auth,
   firebaseSignUpAndSendVerification,
   firebaseSignInAndGetIdToken,
+  firebaseEnsureUserAccount,
+  firebaseSendPasswordReset,
+  firebaseAdminProvisionPassword,
+  checkFirestoreEmailExists,
   firebaseResendVerificationEmail,
   firebaseVerifyEmailWithActionCode,
   firebaseCheckEmailVerified,
@@ -81,6 +85,7 @@ interface AppContextType {
   currentUser: UserProfile | null;
   setCurrentUser: (user: UserProfile | null) => void;
   login: (email: string, password: string) => Promise<{ success: boolean; message?: string; code?: string; userEmail?: string }>;
+  sendPasswordReset: (email: string) => Promise<{ success: boolean; message: string; code?: string }>;
   register: (data: {
     firstName: string;
     lastName: string;
@@ -148,6 +153,11 @@ interface AppContextType {
   approveUser: (id: string) => Promise<boolean>;
   rejectUser: (id: string, reason?: string) => Promise<boolean>;
   setUserApprovalStatus: (id: string, status: 'pending' | 'approved' | 'rejected', reason?: string) => Promise<boolean>;
+  adminResetUserPassword: (
+    userId: string,
+    email: string,
+    newPassword: string
+  ) => Promise<{ success: boolean; message: string; alreadyExistsInFirebase?: boolean }>;
   deleteUser: (id: string) => void;
   purgeTempUsers: () => void;
 
@@ -583,6 +593,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const data = await cloned.json();
           if (data?.code === 'NDA_REQUIRED') {
             setNdaStatus((prev) => ({
+              enforcementEnabled: true,
               requiresSignature: true,
               activeVersion: String(data.activeVersion || prev?.activeVersion || '1.0'),
               signedVersion: prev?.signedVersion || null,
@@ -592,6 +603,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }));
             if (typeof window !== 'undefined' && window.location.pathname !== '/nda') {
               window.history.replaceState({}, '', '/nda');
+            }
+          } else if (data?.code === 'NDA_DISABLED') {
+            setNdaStatus((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    enforcementEnabled: false,
+                    requiresSignature: false,
+                    needsReSign: false,
+                  }
+                : {
+                    enforcementEnabled: false,
+                    requiresSignature: false,
+                    exempt: false,
+                    activeVersion: '1.0',
+                    signedVersion: null,
+                    signedAt: null,
+                    needsReSign: false,
+                  }
+            );
+            if (typeof window !== 'undefined' && window.location.pathname === '/nda') {
+              window.history.replaceState({}, '', '/');
             }
           }
         } catch {}
@@ -609,8 +642,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const data = await res.json();
       if (data?.success && data.ndaStatus) {
         setNdaStatus(data.ndaStatus);
-        if (data.ndaStatus.requiresSignature && typeof window !== 'undefined' && window.location.pathname !== '/nda') {
+        if (
+          data.ndaStatus.enforcementEnabled &&
+          data.ndaStatus.requiresSignature &&
+          typeof window !== 'undefined' &&
+          window.location.pathname !== '/nda'
+        ) {
           window.history.replaceState({}, '', '/nda');
+        } else if (
+          (!data.ndaStatus.enforcementEnabled || !data.ndaStatus.requiresSignature) &&
+          !data.ndaStatus.exempt &&
+          typeof window !== 'undefined' &&
+          window.location.pathname === '/nda'
+        ) {
+          window.history.replaceState({}, '', '/');
         }
         return data.ndaStatus;
       }
@@ -656,7 +701,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(`Unexpected server response (HTTP ${res.status}). Please try again.`);
       }
       if (!res.ok || !data?.success) {
-        throw new Error(data?.message || 'Failed to record NDA signature.');
+        const err: any = new Error(data?.message || 'Failed to record NDA signature.');
+        if (data?.code) err.code = data.code;
+        throw err;
       }
 
       setCurrentUserState((prev) => {
@@ -724,7 +771,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       // If user is authenticated but NDA signature is pending, only load NDA document (never dashboard resources)
-      if (ndaStatus?.requiresSignature) {
+      if (ndaStatus?.enforcementEnabled && ndaStatus?.requiresSignature) {
         await fetchActiveNda();
         setIsSyncing(false);
         return;
@@ -1044,11 +1091,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             saveStorage('currentUser', data.user);
             if (data.ndaStatus) {
               setNdaStatus(data.ndaStatus);
-              if (data.ndaStatus.requiresSignature) {
+              if (data.ndaStatus.enforcementEnabled && data.ndaStatus.requiresSignature) {
                 if (typeof window !== 'undefined' && window.location.pathname !== '/nda') {
                   window.history.replaceState({}, '', '/nda');
                 }
                 fetchActiveNda();
+              } else if (
+                data.user.role !== 'admin' &&
+                typeof window !== 'undefined' &&
+                window.location.pathname === '/nda'
+              ) {
+                window.history.replaceState({}, '', '/');
               }
             }
           }
@@ -1253,7 +1306,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const postLogin = async (firebaseIdToken?: string) => {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
       try {
         const res = await fetch(`${API_BASE}/api/auth/login`, {
           method: 'POST',
@@ -1313,11 +1366,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return prev.map((u) => (u.email.toLowerCase() === normEmail ? data.user : u));
         });
         if (
+          data.ndaStatus?.enforcementEnabled &&
           data.ndaStatus?.requiresSignature &&
           typeof window !== 'undefined' &&
           window.location.pathname !== '/nda'
         ) {
           window.history.replaceState({}, '', '/nda');
+        } else if (
+          (!data.ndaStatus?.enforcementEnabled || !data.ndaStatus?.requiresSignature) &&
+          data.user.role !== 'admin' &&
+          typeof window !== 'undefined' &&
+          window.location.pathname === '/nda'
+        ) {
+          window.history.replaceState({}, '', '/');
         }
         return { success: true };
       }
@@ -1357,6 +1418,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const firstAttempt = await postLogin();
       const resolvedFirst = handleServerLoginResponse(firstAttempt.res, firstAttempt.data);
       if (resolvedFirst) {
+        if (resolvedFirst.success && firstAttempt.data?.user?.role !== 'admin') {
+          // Ensure legacy contributors logged in via server hash also have a Firebase Auth record for future deploys
+          firebaseEnsureUserAccount(normEmail, password).catch(() => {});
+        }
         return resolvedFirst;
       }
 
@@ -1386,6 +1451,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             success: false,
             message: 'Your account has been disabled. Please contact platform support.',
           };
+        } else if (fbRes.code === 'auth/network-request-failed') {
+          return {
+            success: false,
+            message: 'Network error while verifying credentials. Please check your connection and try again.',
+          };
         }
       }
 
@@ -1404,6 +1474,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         message: 'Unable to sign in right now. Please check your connection and try again.',
       };
     }
+  };
+
+  const sendPasswordReset = async (
+    email: string
+  ): Promise<{ success: boolean; message: string; code?: string }> => {
+    return firebaseSendPasswordReset(email);
   };
 
   const register = async (data: {
@@ -1437,6 +1513,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, message: 'Please fill out all required fields.' };
     }
 
+    // Prevent creating duplicate profiles if this email already exists in Firestore or local directory
+    const existsInState = users.some((u) => u.email.toLowerCase() === normEmail);
+    const existsInFirestore = await checkFirestoreEmailExists(normEmail);
+    if (existsInState || existsInFirestore) {
+      return {
+        success: false,
+        message: 'An account with this email address already exists. Please log in or use Forgot Password.',
+      };
+    }
+
     // Step 2 & 3: Firebase creates the account and sends the verification email immediately
     let fbUser: any = null;
     let fbEmailSent = false;
@@ -1452,7 +1538,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (fbResult.code === 'auth/email-already-in-use') {
           return {
             success: false,
-            message: 'An account with this email address already exists. Please log in.',
+            message: 'An account with this email address already exists. Please log in or use Forgot Password.',
           };
         }
         if (fbResult.code === 'auth/weak-password') {
@@ -1465,6 +1551,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return {
             success: false,
             message: 'Please provide a valid email address.',
+          };
+        }
+        if (fbResult.code === 'auth/network-request-failed') {
+          return {
+            success: false,
+            message: 'Network error during registration. Please check your connection and try again.',
           };
         }
         if (fbResult.code === 'auth/operation-not-allowed') {
@@ -1951,15 +2043,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const approvalDate = new Date().toISOString();
     let updatedUserSnapshot: UserProfile | null = null;
     setUsers((prev) => {
+      const target = prev.find((u) => u.id === id);
+      const targetEmail = target?.email?.trim().toLowerCase();
       const next = prev.map((u) => {
-        if (u.id === id) {
+        if (u.id === id || (targetEmail && u.email?.trim().toLowerCase() === targetEmail)) {
           const updated: UserProfile = {
             ...u,
             approvalStatus: 'approved',
             approvalDate,
             rejectionReason: undefined,
           };
-          updatedUserSnapshot = updated;
+          if (u.id === id) {
+            updatedUserSnapshot = updated;
+          }
           saveUserToFirestore(updated).catch(() => {});
           return updated;
         }
@@ -1982,6 +2078,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       console.warn('Approve user notice:', e);
     }
     return true;
+  };
+
+  const adminResetUserPassword = async (
+    userId: string,
+    email: string,
+    newPassword: string
+  ): Promise<{ success: boolean; message: string; alreadyExistsInFirebase?: boolean }> => {
+    const cleanPass = String(newPassword || '');
+    if (cleanPass.trim().length < 6) {
+      return { success: false, message: 'Temporary password must be at least 6 characters long.' };
+    }
+    try {
+      const res = await apiFetch(`${API_BASE}/api/users/${userId}/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newPassword: cleanPass, email }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          message: data?.message || 'Failed to update server password.',
+        };
+      }
+
+      const fbProvision = await firebaseAdminProvisionPassword(email, cleanPass);
+      return {
+        success: true,
+        alreadyExistsInFirebase: fbProvision.alreadyExistsInFirebase,
+        message: fbProvision.message,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: err?.message || 'Unable to reset user password right now.',
+      };
+    }
   };
 
   const rejectUser = async (id: string, reason?: string): Promise<boolean> => {
@@ -3575,6 +3708,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         currentUser,
         setCurrentUser,
         login,
+        sendPasswordReset,
         register,
         resendVerificationEmail,
         verifyEmailByToken,
@@ -3602,6 +3736,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         approveUser,
         rejectUser,
         setUserApprovalStatus,
+        adminResetUserPassword,
         deleteUser,
         purgeTempUsers,
 

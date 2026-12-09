@@ -3,6 +3,7 @@ import {
   getAuth,
   createUserWithEmailAndPassword,
   sendEmailVerification,
+  sendPasswordResetEmail,
   applyActionCode,
   checkActionCode,
   signInWithEmailAndPassword,
@@ -1458,5 +1459,142 @@ export async function firebaseSignInAndGetIdToken(
       message: err?.message,
     };
   }
+}
+
+function getSecondaryAuth() {
+  const existing = getApps().find((a) => a.name === 'nexora-bg-auth');
+  const secApp = existing || initializeApp(firebaseConfig, 'nexora-bg-auth');
+  return getAuth(secApp);
+}
+
+/**
+ * Checks Firestore for an existing user profile by email to prevent duplicate registrations.
+ */
+export async function checkFirestoreEmailExists(email: string): Promise<boolean> {
+  if (isQuotaExhausted()) return false;
+  const normEmail = email.trim().toLowerCase();
+  return withTimeout(
+    (async () => {
+      try {
+        const q = query(
+          collection(db, 'users'),
+          where('email', '==', normEmail),
+          limit(2)
+        );
+        const snap = await getDocs(q);
+        return !snap.empty;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.LIST, 'users');
+        return false;
+      }
+    })(),
+    2500,
+    false
+  );
+}
+
+/**
+ * Silently provisions a Firebase Auth login for legacy contributors who logged in via server password hash,
+ * using a secondary Firebase app so the active auth state is untouched.
+ */
+export async function firebaseEnsureUserAccount(
+  email: string,
+  pass: string
+): Promise<{ created: boolean; alreadyExists?: boolean; code?: string }> {
+  const normEmail = email.trim().toLowerCase();
+  if (!normEmail || !pass || pass.length < 6) {
+    return { created: false };
+  }
+  try {
+    const secAuth = getSecondaryAuth();
+    await createUserWithEmailAndPassword(secAuth, normEmail, pass);
+    await signOut(secAuth).catch(() => {});
+    return { created: true };
+  } catch (err: any) {
+    const code = err?.code as string | undefined;
+    if (code === 'auth/email-already-in-use') {
+      return { created: false, alreadyExists: true, code };
+    }
+    return { created: false, code };
+  }
+}
+
+/**
+ * Dispatches an official Firebase password reset email.
+ */
+export async function firebaseSendPasswordReset(email: string): Promise<{
+  success: boolean;
+  message: string;
+  code?: string;
+}> {
+  const normEmail = email.trim().toLowerCase();
+  if (!normEmail) {
+    return { success: false, message: 'Please enter your email address.' };
+  }
+  try {
+    await sendPasswordResetEmail(auth, normEmail, {
+      url: typeof window !== 'undefined' ? window.location.origin : 'https://nexoraworkforce-seven.vercel.app',
+    });
+    return {
+      success: true,
+      message: `If an account exists for ${normEmail}, a password reset link has been sent. Please check your inbox and spam folder.`,
+    };
+  } catch (err: any) {
+    const code = err?.code as string | undefined;
+    if (code === 'auth/invalid-email') {
+      return { success: false, code, message: 'Please enter a valid email address.' };
+    }
+    if (code === 'auth/too-many-requests') {
+      return {
+        success: false,
+        code,
+        message: 'Too many reset requests. Please wait a few minutes and try again.',
+      };
+    }
+    return {
+      success: false,
+      code,
+      message: err?.message || 'Unable to send password reset email right now.',
+    };
+  }
+}
+
+/**
+ * Admin helper: ensures a contributor who registered before Firebase Auth existed gets a Firebase Auth login,
+ * or detects if they already exist in Firebase Auth so a reset email can be used.
+ */
+export async function firebaseAdminProvisionPassword(
+  email: string,
+  tempPassword: string
+): Promise<{
+  success: boolean;
+  provisionedInFirebase: boolean;
+  alreadyExistsInFirebase: boolean;
+  message: string;
+}> {
+  const res = await firebaseEnsureUserAccount(email, tempPassword);
+  if (res.created) {
+    return {
+      success: true,
+      provisionedInFirebase: true,
+      alreadyExistsInFirebase: false,
+      message: 'Login password created in both server storage and Firebase Authentication.',
+    };
+  }
+  if (res.alreadyExists) {
+    return {
+      success: true,
+      provisionedInFirebase: false,
+      alreadyExistsInFirebase: true,
+      message:
+        'Server password updated. Note: this contributor already has a Firebase Authentication account — they can sign in with this password on the active server or use "Forgot password?" to update Firebase Auth.',
+    };
+  }
+  return {
+    success: true,
+    provisionedInFirebase: false,
+    alreadyExistsInFirebase: false,
+    message: 'Server password updated.',
+  };
 }
 

@@ -62,8 +62,27 @@ const AppContent: React.FC = () => {
     isOpen: false,
   });
 
-  // Admin preview of public/contributor maintenance page
+  // Admin preview of public/contributor maintenance page and NDA onboarding page
   const [isAdminPreviewingMaintenance, setIsAdminPreviewingMaintenance] = useState(false);
+  const [isAdminPreviewingNda, setIsAdminPreviewingNda] = useState(
+    () => typeof window !== 'undefined' && window.location.pathname === '/nda'
+  );
+
+  // Keep /nda route hidden from non-admin users when NDA enforcement is OFF or already signed
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || window.location.pathname !== '/nda') return;
+    if (!currentUser) {
+      window.history.replaceState({}, '', '/');
+      return;
+    }
+    if (currentUser.role === 'admin') {
+      setIsAdminPreviewingNda(true);
+      return;
+    }
+    if (!(ndaStatus?.enforcementEnabled && ndaStatus?.requiresSignature)) {
+      window.history.replaceState({}, '', '/');
+    }
+  }, [currentUser, ndaStatus?.enforcementEnabled, ndaStatus?.requiresSignature]);
 
   // Check URL query param or hash for email verification links (?verifyToken=... or #verify=...)
   React.useEffect(() => {
@@ -298,8 +317,12 @@ const AppContent: React.FC = () => {
     );
   }
 
-  // 1.5 MANDATORY ONE-TIME NDA SIGNING GATE (Shows ONLY the NDA page + logout until signed)
-  if (ndaStatus?.requiresSignature) {
+  // 1.5 MANDATORY ONE-TIME NDA SIGNING GATE (Active ONLY when NDA enforcement is ON and user is unsigned non-admin)
+  if (
+    currentUser.role !== 'admin' &&
+    ndaStatus?.enforcementEnabled &&
+    ndaStatus?.requiresSignature
+  ) {
     return <NdaSigningPage />;
   }
 
@@ -409,7 +432,16 @@ const AppContent: React.FC = () => {
               )}
               {adminTab === 'bulk-earning-credit' && <AdminBulkEarningCreditView />}
               {adminTab === 'project-payment-records' && <AdminProjectPaymentRecordsView />}
-              {adminTab === 'nda' && <AdminNDAView />}
+              {adminTab === 'nda' && (
+                <AdminNDAView
+                  onPreviewNda={() => {
+                    if (typeof window !== 'undefined') {
+                      window.history.replaceState({}, '', '/nda');
+                    }
+                    setIsAdminPreviewingNda(true);
+                  }}
+                />
+              )}
               {adminTab === 'maintenance' && <AdminMaintenanceView />}
               {adminTab === 'settings' && <AdminSettingsView onNavigateToMaintenance={() => setAdminTab('maintenance')} />}
             </ErrorBoundary>
@@ -421,6 +453,21 @@ const AppContent: React.FC = () => {
           isOpen={isAdminCreateOpen}
           onClose={() => setIsAdminCreateOpen(false)}
         />
+
+        {/* Admin NDA Preview Overlay (available even when NDA enforcement is OFF) */}
+        {isAdminPreviewingNda && (
+          <div className="fixed inset-0 z-50 bg-slate-50 overflow-y-auto">
+            <NdaSigningPage
+              isPreview
+              onExitPreview={() => {
+                setIsAdminPreviewingNda(false);
+                if (typeof window !== 'undefined' && window.location.pathname === '/nda') {
+                  window.history.replaceState({}, '', '/');
+                }
+              }}
+            />
+          </div>
+        )}
 
         {/* Admin Maintenance Screen Preview Overlay */}
         {isAdminPreviewingMaintenance && (

@@ -114,7 +114,7 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
       id: 'nda',
       label: 'NDA Compliance',
       icon: ShieldCheck,
-      badge: unsignedNdaCount > 0 ? unsignedNdaCount : undefined,
+      badge: ndaStatus?.enforcementEnabled && unsignedNdaCount > 0 ? unsignedNdaCount : undefined,
     },
     {
       id: 'maintenance',

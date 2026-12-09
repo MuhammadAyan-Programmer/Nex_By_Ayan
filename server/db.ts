@@ -226,12 +226,22 @@ export interface StoredNdaSignature {
 }
 
 export interface StoredNdaSettings {
-  require_admin_nda: boolean;
+  nda_enforcement_enabled: boolean;
   updated_at: string;
   updated_by?: string;
 }
 
+export interface StoredNdaSettingAudit {
+  id: string;
+  admin_id: string;
+  old_value: boolean;
+  new_value: boolean;
+  timestamp: string;
+  ip: string;
+}
+
 export interface NdaUserStatusInfo {
+  enforcementEnabled: boolean;
   requiresSignature: boolean;
   signed: boolean;
   exempt: boolean;
@@ -239,7 +249,6 @@ export interface NdaUserStatusInfo {
   signedVersion: string | null;
   signedAt: string | null;
   needsReSign: boolean;
-  requireAdminNda: boolean;
   latestSignatureId?: string;
 }
 
@@ -387,10 +396,13 @@ class DatabaseService {
   private ndaVersionsCache: StoredNdaVersion[] = [];
   private ndaSignaturesCache: StoredNdaSignature[] = [];
   private ndaSettingsCache: StoredNdaSettings = {
-    require_admin_nda: false,
+    nda_enforcement_enabled: false,
     updated_at: new Date().toISOString(),
     updated_by: 'system',
   };
+  private ndaSettingAuditCache: StoredNdaSettingAudit[] = [];
+  private ndaEnforcementReadCache: { value: boolean; expiresAt: number } | null = null;
+  private static readonly NDA_CACHE_TTL_MS = 30_000;
   private earningsMutex: Promise<void> = Promise.resolve();
   private ndaMutex: Promise<void> = Promise.resolve();
   private refreshPromise: Promise<void> | null = null;
@@ -427,17 +439,29 @@ class DatabaseService {
     this.earningsCache = loadJsonFile<StoredEarning[]>('earnings.json', []);
     this.bulkCreditBatchesCache = loadJsonFile<StoredBulkCreditBatch[]>('bulk_credit_batches.json', []);
 
-    // Load NDA versions, append-only signatures, and settings
+    // Load NDA versions, append-only signatures, settings (fail-open default false), and audit logs
     this.ndaVersionsCache = loadJsonFile<StoredNdaVersion[]>('nda_versions.json', []);
     if (this.ndaVersionsCache.length === 0) {
       this.ndaVersionsCache = [INITIAL_NDA_V1];
     }
     this.ndaSignaturesCache = loadJsonFile<StoredNdaSignature[]>('nda_signatures.json', []);
-    this.ndaSettingsCache = loadJsonFile<StoredNdaSettings>('nda_settings.json', {
-      require_admin_nda: false,
-      updated_at: new Date().toISOString(),
-      updated_by: 'system',
-    });
+    const rawSettings = loadJsonFile<any>('nda_settings.json', null);
+    this.ndaSettingsCache = {
+      nda_enforcement_enabled:
+        rawSettings && typeof rawSettings.nda_enforcement_enabled === 'boolean'
+          ? rawSettings.nda_enforcement_enabled === true
+          : false,
+      updated_at:
+        rawSettings && typeof rawSettings.updated_at === 'string'
+          ? rawSettings.updated_at
+          : new Date().toISOString(),
+      updated_by:
+        rawSettings && typeof rawSettings.updated_by === 'string'
+          ? rawSettings.updated_by
+          : 'system',
+    };
+    const rawAudit = loadJsonFile<StoredNdaSettingAudit[]>('nda_setting_audit.json', []);
+    this.ndaSettingAuditCache = Array.isArray(rawAudit) ? rawAudit : [];
 
     // Immediately guarantee single Admin account exists in memory with hashed password
     this.ensureSingleAdminAccount();
@@ -719,9 +743,18 @@ class DatabaseService {
 
       CREATE TABLE IF NOT EXISTS nda_settings (
         id TEXT PRIMARY KEY,
-        require_admin_nda BOOLEAN NOT NULL DEFAULT false,
+        nda_enforcement_enabled BOOLEAN NOT NULL DEFAULT false,
         updated_at TEXT NOT NULL,
         updated_by TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS nda_setting_audit (
+        id TEXT PRIMARY KEY,
+        admin_id TEXT NOT NULL,
+        old_value BOOLEAN NOT NULL,
+        new_value BOOLEAN NOT NULL,
+        timestamp TEXT NOT NULL,
+        ip TEXT NOT NULL
       );
     `);
 
@@ -755,6 +788,9 @@ class DatabaseService {
         EXCEPTION WHEN duplicate_column THEN END;
         BEGIN
           ALTER TABLE users ADD COLUMN nda_signed_at TEXT;
+        EXCEPTION WHEN duplicate_column THEN END;
+        BEGIN
+          ALTER TABLE nda_settings ADD COLUMN nda_enforcement_enabled BOOLEAN NOT NULL DEFAULT false;
         EXCEPTION WHEN duplicate_column THEN END;
       END $$;
     `);
@@ -1081,10 +1117,30 @@ class DatabaseService {
       if (ndaSetRes.rows.length > 0) {
         const r = ndaSetRes.rows[0];
         this.ndaSettingsCache = {
-          require_admin_nda: Boolean(r.require_admin_nda),
-          updated_at: r.updated_at,
+          nda_enforcement_enabled:
+            typeof r.nda_enforcement_enabled === 'boolean' ? r.nda_enforcement_enabled === true : false,
+          updated_at: r.updated_at || new Date().toISOString(),
           updated_by: r.updated_by || undefined,
         };
+      }
+
+      const ndaAuditRes = await this.pool.query('SELECT * FROM nda_setting_audit ORDER BY timestamp DESC');
+      if (ndaAuditRes.rows.length > 0) {
+        const auditMap = new Map<string, StoredNdaSettingAudit>();
+        for (const a of this.ndaSettingAuditCache) auditMap.set(a.id, a);
+        for (const r of ndaAuditRes.rows) {
+          auditMap.set(r.id, {
+            id: r.id,
+            admin_id: r.admin_id,
+            old_value: Boolean(r.old_value),
+            new_value: Boolean(r.new_value),
+            timestamp: r.timestamp,
+            ip: r.ip || 'unknown',
+          });
+        }
+        this.ndaSettingAuditCache = Array.from(auditMap.values()).sort((a, b) =>
+          (b.timestamp || '').localeCompare(a.timestamp || '')
+        );
       }
 
       // Maintain single admin account in memory state
@@ -1107,6 +1163,7 @@ class DatabaseService {
     writeJsonFile('nda_versions.json', this.ndaVersionsCache);
     writeJsonFile('nda_signatures.json', this.ndaSignaturesCache);
     writeJsonFile('nda_settings.json', this.ndaSettingsCache);
+    writeJsonFile('nda_setting_audit.json', this.ndaSettingAuditCache);
   }
 
   private recalculateProjectCapacities(): void {
@@ -2458,18 +2515,44 @@ class DatabaseService {
           );
         }
 
-        // Ensure default settings row exists
+        // Ensure default settings row exists with nda_enforcement_enabled = false (never overrides if already configured)
         await this.pool.query(
-          `INSERT INTO nda_settings (id, require_admin_nda, updated_at, updated_by)
-           VALUES ('default', $1, $2, $3)
+          `INSERT INTO nda_settings (id, nda_enforcement_enabled, updated_at, updated_by)
+           VALUES ('default', false, $1, $2)
            ON CONFLICT (id) DO NOTHING`,
           [
-            this.ndaSettingsCache.require_admin_nda,
-            this.ndaSettingsCache.updated_at,
-            this.ndaSettingsCache.updated_by || 'system',
+            this.ndaSettingsCache.updated_at || new Date().toISOString(),
+            this.ndaSettingsCache.updated_by || 'migration',
           ]
         );
+      } else {
+        // FileStore migration: ensure nda_settings.json has boolean nda_enforcement_enabled (default false) without blocking anyone
+        const settingsPath = path.join(DATA_DIR, 'nda_settings.json');
+        let currentRaw: any = null;
+        try {
+          if (fs.existsSync(settingsPath)) {
+            currentRaw = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+          }
+        } catch {
+          currentRaw = null;
+        }
+        const existingBool =
+          currentRaw && typeof currentRaw.nda_enforcement_enabled === 'boolean'
+            ? currentRaw.nda_enforcement_enabled === true
+            : false;
+        this.ndaSettingsCache = {
+          nda_enforcement_enabled: existingBool,
+          updated_at:
+            currentRaw && typeof currentRaw.updated_at === 'string'
+              ? currentRaw.updated_at
+              : new Date().toISOString(),
+          updated_by:
+            currentRaw && typeof currentRaw.updated_by === 'string'
+              ? currentRaw.updated_by
+              : 'migration',
+        };
       }
+      this.clearNdaEnforcementCache();
 
       this.syncUsersNdaFlagsInMemory();
 
@@ -2602,46 +2685,159 @@ class DatabaseService {
     });
   }
 
+  public clearNdaEnforcementCache(): void {
+    this.ndaEnforcementReadCache = null;
+  }
+
+  /**
+   * Fail-open cached reader for nda_enforcement_enabled.
+   * Caches for max 30 seconds and returns false (OFF) if missing, invalid, or unreadable.
+   */
+  public async getNdaEnforcementEnabled(): Promise<boolean> {
+    const now = Date.now();
+    if (this.ndaEnforcementReadCache && now < this.ndaEnforcementReadCache.expiresAt) {
+      return this.ndaEnforcementReadCache.value;
+    }
+
+    let enabled = false;
+    try {
+      if (this.isPostgres && this.pool) {
+        const res = await this.pool.query(
+          "SELECT nda_enforcement_enabled, updated_at, updated_by FROM nda_settings WHERE id = 'default' LIMIT 1"
+        );
+        if (res.rows.length > 0 && typeof res.rows[0].nda_enforcement_enabled === 'boolean') {
+          enabled = res.rows[0].nda_enforcement_enabled === true;
+          this.ndaSettingsCache = {
+            nda_enforcement_enabled: enabled,
+            updated_at: res.rows[0].updated_at || new Date().toISOString(),
+            updated_by: res.rows[0].updated_by || undefined,
+          };
+        } else {
+          enabled = false;
+        }
+      } else {
+        const settingsPath = path.join(DATA_DIR, 'nda_settings.json');
+        if (fs.existsSync(settingsPath)) {
+          const rawStr = fs.readFileSync(settingsPath, 'utf-8');
+          const parsed = JSON.parse(rawStr);
+          if (parsed && typeof parsed === 'object' && typeof parsed.nda_enforcement_enabled === 'boolean') {
+            enabled = parsed.nda_enforcement_enabled === true;
+            this.ndaSettingsCache = {
+              nda_enforcement_enabled: enabled,
+              updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : new Date().toISOString(),
+              updated_by: typeof parsed.updated_by === 'string' ? parsed.updated_by : undefined,
+            };
+          } else {
+            enabled = false;
+          }
+        } else {
+          enabled = false;
+        }
+      }
+    } catch (err) {
+      console.warn('[NDA Settings] Unable to read nda_enforcement_enabled, failing open (OFF):', err);
+      enabled = false;
+    }
+
+    this.ndaEnforcementReadCache = {
+      value: enabled,
+      expiresAt: Date.now() + DatabaseService.NDA_CACHE_TTL_MS,
+    };
+    return enabled;
+  }
+
   public async getNdaSettings(): Promise<StoredNdaSettings> {
+    const enabled = await this.getNdaEnforcementEnabled();
+    return {
+      nda_enforcement_enabled: enabled,
+      updated_at: this.ndaSettingsCache.updated_at,
+      updated_by: this.ndaSettingsCache.updated_by,
+    };
+  }
+
+  public async getNdaSettingAuditLogs(): Promise<StoredNdaSettingAudit[]> {
     if (this.isPostgres && this.pool) {
       await this.refreshFromSql();
     }
-    return { ...this.ndaSettingsCache };
+    return [...this.ndaSettingAuditCache].sort((a, b) =>
+      (b.timestamp || '').localeCompare(a.timestamp || '')
+    );
   }
 
-  public async updateNdaSettings(
-    requireAdminNda: boolean,
-    updatedBy: string
-  ): Promise<StoredNdaSettings> {
+  public async updateNdaEnforcementSetting(
+    enabled: boolean,
+    adminId: string,
+    ip: string
+  ): Promise<{ settings: StoredNdaSettings; auditEntry: StoredNdaSettingAudit }> {
     return this.runWithNdaLock(async () => {
+      this.clearNdaEnforcementCache();
+      const oldValue = await this.getNdaEnforcementEnabled();
+      const nextEnabled = enabled === true;
+      const nowIso = new Date().toISOString();
+
       const next: StoredNdaSettings = {
-        require_admin_nda: Boolean(requireAdminNda),
-        updated_at: new Date().toISOString(),
-        updated_by: updatedBy,
+        nda_enforcement_enabled: nextEnabled,
+        updated_at: nowIso,
+        updated_by: adminId,
+      };
+
+      const auditEntry: StoredNdaSettingAudit = {
+        id: `ndaaud-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        admin_id: adminId,
+        old_value: oldValue,
+        new_value: nextEnabled,
+        timestamp: nowIso,
+        ip: String(ip || 'unknown').slice(0, 128),
       };
 
       if (this.isPostgres && this.pool) {
-        await this.pool.query(
-          `INSERT INTO nda_settings (id, require_admin_nda, updated_at, updated_by)
-           VALUES ('default', $1, $2, $3)
-           ON CONFLICT (id) DO UPDATE SET
-             require_admin_nda = EXCLUDED.require_admin_nda,
-             updated_at = EXCLUDED.updated_at,
-             updated_by = EXCLUDED.updated_by`,
-          [next.require_admin_nda, next.updated_at, next.updated_by || 'admin']
-        );
+        const client = await this.pool.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query(
+            `INSERT INTO nda_settings (id, nda_enforcement_enabled, updated_at, updated_by)
+             VALUES ('default', $1, $2, $3)
+             ON CONFLICT (id) DO UPDATE SET
+               nda_enforcement_enabled = EXCLUDED.nda_enforcement_enabled,
+               updated_at = EXCLUDED.updated_at,
+               updated_by = EXCLUDED.updated_by`,
+            [next.nda_enforcement_enabled, next.updated_at, next.updated_by || adminId]
+          );
+          await client.query(
+            `INSERT INTO nda_setting_audit (id, admin_id, old_value, new_value, timestamp, ip)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [
+              auditEntry.id,
+              auditEntry.admin_id,
+              auditEntry.old_value,
+              auditEntry.new_value,
+              auditEntry.timestamp,
+              auditEntry.ip,
+            ]
+          );
+          await client.query('COMMIT');
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        } finally {
+          client.release();
+        }
       }
 
       this.ndaSettingsCache = next;
+      this.ndaSettingAuditCache.unshift(auditEntry);
       this.saveAll();
-      return { ...next };
+      // Immediately clear the 30-second cache so the new setting takes effect right away
+      this.clearNdaEnforcementCache();
+
+      return { settings: { ...next }, auditEntry };
     });
   }
 
   public async getNdaStatusForUser(user: StoredUser): Promise<NdaUserStatusInfo> {
+    const enforcementEnabled = await this.getNdaEnforcementEnabled();
     const active = await this.getActiveNdaVersion();
-    const settings = await this.getNdaSettings();
-    const isExempt = user.role === 'admin' && !settings.require_admin_nda;
+    const isExempt = user.role === 'admin';
 
     const activeSig = this.ndaSignaturesCache.find(
       (s) => s.user_id === user.id && s.nda_version === active.version
@@ -2653,9 +2849,24 @@ class DatabaseService {
     );
     const signedVersion = activeSig?.nda_version || user.nda_signed_version || latestAnySig?.nda_version || null;
     const signedAt = activeSig?.signed_at || user.nda_signed_at || latestAnySig?.signed_at || null;
-    const needsReSign = Boolean(!signedActive && signedVersion && signedVersion !== active.version);
 
+    if (!enforcementEnabled) {
+      return {
+        enforcementEnabled: false,
+        requiresSignature: false,
+        signed: signedActive,
+        exempt: isExempt,
+        activeVersion: active.version,
+        signedVersion,
+        signedAt,
+        needsReSign: false,
+        latestSignatureId: activeSig?.id || latestAnySig?.id,
+      };
+    }
+
+    const needsReSign = Boolean(!signedActive && signedVersion && signedVersion !== active.version);
     return {
+      enforcementEnabled: true,
       requiresSignature: !isExempt && !signedActive,
       signed: signedActive,
       exempt: isExempt,
@@ -2663,7 +2874,6 @@ class DatabaseService {
       signedVersion,
       signedAt,
       needsReSign,
-      requireAdminNda: settings.require_admin_nda,
       latestSignatureId: activeSig?.id || latestAnySig?.id,
     };
   }

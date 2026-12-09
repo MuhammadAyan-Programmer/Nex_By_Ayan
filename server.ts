@@ -78,7 +78,33 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // =================== SERVER-SIDE AUTHENTICATION & NDA GUARD HELPERS ===================
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+let FIREBASE_PROJECT_ID = 'imperial-archive-0cbh2';
+let FIRESTORE_DATABASE_ID = 'ai-studio-nexoraworkforce-5d81d9ae-e78e-457e-9833-7f12794e51fb';
+let FIREBASE_WEB_API_KEY = '';
+try {
+  const candidateConfigPaths = [
+    path.join(process.cwd(), 'firebase-applet-config.json'),
+    path.join(path.dirname(process.argv[1] || process.cwd()), '..', 'firebase-applet-config.json'),
+  ];
+  for (const fbConfigPath of candidateConfigPaths) {
+    if (fs.existsSync(fbConfigPath)) {
+      const fbCfg = JSON.parse(fs.readFileSync(fbConfigPath, 'utf8'));
+      if (fbCfg.projectId) FIREBASE_PROJECT_ID = String(fbCfg.projectId).trim();
+      if (fbCfg.firestoreDatabaseId) FIRESTORE_DATABASE_ID = String(fbCfg.firestoreDatabaseId).trim();
+      if (fbCfg.apiKey) FIREBASE_WEB_API_KEY = String(fbCfg.apiKey).trim();
+      break;
+    }
+  }
+} catch (cfgErr) {
+  console.warn('[Auth] Could not load firebase-applet-config.json:', cfgErr);
+}
+
+const SESSION_SECRET =
+  process.env.SESSION_SECRET ||
+  crypto
+    .createHmac('sha256', CANONICAL_ADMIN_PASSWORD)
+    .update(`${FIREBASE_PROJECT_ID}:${FIRESTORE_DATABASE_ID}:nexora-session-v1`)
+    .digest('hex');
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_COOKIE_NAME = 'nexora_session';
 
@@ -198,7 +224,26 @@ async function resolveAuthenticatedUser(req: Request): Promise<StoredUser | null
   if (!token) return null;
   const payload = verifySessionToken(token);
   if (!payload) return null;
-  const user = (await db.getUserById(payload.uid)) || (await db.getUserByEmail(payload.email));
+  let user = (await db.getUserById(payload.uid)) || (await db.getUserByEmail(payload.email));
+  if (!user && payload.role === 'admin' && payload.email.toLowerCase() === CANONICAL_ADMIN_EMAIL.toLowerCase()) {
+    db.ensureSingleAdminAccount();
+    user = await db.getUserByEmail(CANONICAL_ADMIN_EMAIL);
+  }
+  if (!user && payload.role !== 'admin') {
+    const fbProfile = await fetchFirestoreUserByEmail(payload.email);
+    if (fbProfile) {
+      user = await db.upsertUser({
+        ...fbProfile,
+        id: fbProfile.id || payload.uid,
+        email: payload.email,
+        role: 'contributor',
+        approvalStatus: fbProfile.approvalStatus || 'approved',
+        isEmailVerified: fbProfile.isEmailVerified ?? true,
+        emailVerified: fbProfile.emailVerified ?? true,
+        status: fbProfile.status === 'suspended' ? 'suspended' : 'active',
+      });
+    }
+  }
   if (!user || user.status === 'suspended') return null;
   return user;
 }
@@ -250,6 +295,12 @@ async function requireAuth(req: Request, res: Response, next: NextFunction) {
 
 async function requireNdaSigned(req: Request, res: Response, next: NextFunction) {
   try {
+    // Always check master NDA switch first — if OFF (or unreadable), let every request through immediately
+    const enforcementEnabled = await db.getNdaEnforcementEnabled();
+    if (!enforcementEnabled) {
+      return next();
+    }
+
     const user = (req as any).authUser as StoredUser | undefined;
     if (!user) {
       return res.status(401).json({
@@ -294,6 +345,12 @@ async function requireNdaSigned(req: Request, res: Response, next: NextFunction)
 
 async function enforceNdaIfAuthenticated(req: Request, res: Response, next: NextFunction) {
   try {
+    // Check master NDA switch first — if OFF, pass immediately
+    const enforcementEnabled = await db.getNdaEnforcementEnabled();
+    if (!enforcementEnabled) {
+      return next();
+    }
+
     const user = await resolveAuthenticatedUser(req);
     if (user) {
       (req as any).authUser = user;
@@ -342,18 +399,35 @@ async function requireAdmin(req: Request, res: Response, next: NextFunction) {
         message: 'Administrator privileges are required to perform this action.',
       });
     }
-    const ndaStatus = await db.getNdaStatusForUser(user);
-    if (ndaStatus.requiresSignature) {
+    (req as any).authUser = user;
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function requireTopLevelAdmin(req: Request, res: Response, next: NextFunction) {
+  try {
+    if (!checkCookieCsrfOrigin(req, res)) return;
+    const user = await resolveAuthenticatedUser(req);
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        code: 'AUTH_REQUIRED',
+        message: 'Top-level administrator authentication required.',
+      });
+    }
+    const isTopLevel =
+      user.role === 'admin' &&
+      user.email.toLowerCase() === CANONICAL_ADMIN_EMAIL.toLowerCase();
+    if (!isTopLevel) {
       return res.status(403).json({
         success: false,
-        code: 'NDA_REQUIRED',
-        message: `You must sign active NDA v${ndaStatus.activeVersion} before accessing administrator tools.`,
-        activeVersion: ndaStatus.activeVersion,
-        redirectTo: '/nda',
+        code: 'FORBIDDEN',
+        message: 'Only the top-level administrator can modify NDA enforcement settings.',
       });
     }
     (req as any).authUser = user;
-    (req as any).ndaStatus = ndaStatus;
     next();
   } catch (err) {
     next(err);
@@ -451,19 +525,7 @@ apiRouter.get('/stats', enforceNdaIfAuthenticated, async (_req: Request, res: Re
 
 // =================== AUTHENTICATION API (Section 5) ===================
 
-// =================== FIREBASE AUTH TOKEN VERIFICATION (RS256 PUBLIC CERTS) ===================
-let FIREBASE_PROJECT_ID = '';
-let FIRESTORE_DATABASE_ID = '(default)';
-try {
-  const fbConfigPath = path.join(process.cwd(), 'firebase-applet-config.json');
-  if (fs.existsSync(fbConfigPath)) {
-    const fbCfg = JSON.parse(fs.readFileSync(fbConfigPath, 'utf8'));
-    FIREBASE_PROJECT_ID = String(fbCfg.projectId || '').trim();
-    FIRESTORE_DATABASE_ID = String(fbCfg.firestoreDatabaseId || '(default)').trim();
-  }
-} catch (cfgErr) {
-  console.warn('[Auth] Could not load firebase-applet-config.json:', cfgErr);
-}
+// =================== FIREBASE AUTH TOKEN VERIFICATION (RS256 PUBLIC CERTS + IDENTITY TOOLKIT FALLBACK) ===================
 
 const GOOGLE_SECURETOKEN_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -504,6 +566,39 @@ interface VerifiedFirebaseUser {
   name?: string;
 }
 
+async function verifyFirebaseIdTokenViaRest(idToken: string): Promise<VerifiedFirebaseUser | null> {
+  if (!FIREBASE_WEB_API_KEY || !idToken) return null;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+        signal: controller.signal,
+      }
+    );
+    clearTimeout(timeout);
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as any;
+    const fbUser = Array.isArray(data?.users) ? data.users[0] : null;
+    if (!fbUser || !fbUser.email) return null;
+    if (fbUser.disabled) return null;
+    return {
+      uid: String(fbUser.localId || ''),
+      email: String(fbUser.email).trim().toLowerCase(),
+      emailVerified: Boolean(fbUser.emailVerified),
+      name: typeof fbUser.displayName === 'string' ? fbUser.displayName : undefined,
+    };
+  } catch (err) {
+    clearTimeout(timeout);
+    console.warn('[Auth] Firebase Identity Toolkit lookup fallback error:', err);
+    return null;
+  }
+}
+
 async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseUser | null> {
   if (!FIREBASE_PROJECT_ID || !idToken || typeof idToken !== 'string') return null;
   const parts = idToken.split('.');
@@ -514,7 +609,7 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseU
     const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
     if (!header || header.alg !== 'RS256' || typeof header.kid !== 'string') {
-      return null;
+      return await verifyFirebaseIdTokenViaRest(idToken);
     }
 
     const nowSec = Math.floor(Date.now() / 1000);
@@ -541,7 +636,9 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseU
       certs = await getGooglePublicCerts(true);
       cert = certs[header.kid];
     }
-    if (!cert) return null;
+    if (!cert) {
+      return await verifyFirebaseIdTokenViaRest(idToken);
+    }
 
     const verifier = crypto.createVerify('RSA-SHA256');
     verifier.update(`${headerB64}.${payloadB64}`);
@@ -557,8 +654,8 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseU
       name: typeof payload.name === 'string' ? payload.name : undefined,
     };
   } catch (err) {
-    console.warn('[Auth] Firebase ID token verification failed:', err);
-    return null;
+    console.warn('[Auth] Firebase ID token verification failed, attempting REST fallback:', err);
+    return await verifyFirebaseIdTokenViaRest(idToken);
   }
 }
 
@@ -585,13 +682,64 @@ function decodeFirestoreField(field: any): any {
   return undefined;
 }
 
+function decodeFirestoreUserDocument(docObj: any, fallbackEmail: string): Partial<StoredUser> & { _sortUpdatedAt?: string } {
+  const decoded: Record<string, any> = {};
+  for (const [k, v] of Object.entries(docObj.fields || {})) {
+    decoded[k] = decodeFirestoreField(v);
+  }
+  const docIdFromPath =
+    typeof docObj.name === 'string' ? docObj.name.split('/').pop() : undefined;
+
+  return {
+    id: decoded.id || docIdFromPath,
+    firstName: decoded.firstName,
+    lastName: decoded.lastName,
+    displayName: decoded.displayName,
+    email: decoded.email
+      ? String(decoded.email).trim().toLowerCase()
+      : fallbackEmail.trim().toLowerCase(),
+    phone: decoded.phone || '',
+    country: decoded.country || '',
+    languages: Array.isArray(decoded.languages) ? decoded.languages : [],
+    languageProficiency:
+      decoded.languageProficiency && typeof decoded.languageProficiency === 'object'
+        ? decoded.languageProficiency
+        : {},
+    skills: Array.isArray(decoded.skills) ? decoded.skills : [],
+    verifiedSkills: Array.isArray(decoded.verifiedSkills) ? decoded.verifiedSkills : undefined,
+    endorsedSkills: Array.isArray(decoded.endorsedSkills) ? decoded.endorsedSkills : undefined,
+    experience: decoded.experience || '',
+    cvLink: decoded.cvLink,
+    resumeUrl: decoded.resumeUrl,
+    role: 'contributor',
+    approvalStatus: decoded.approvalStatus,
+    approvalDate: decoded.approvalDate || undefined,
+    rejectionReason: decoded.rejectionReason || undefined,
+    isEmailVerified: decoded.isEmailVerified ?? decoded.emailVerified ?? true,
+    emailVerified: decoded.emailVerified ?? decoded.isEmailVerified ?? true,
+    profileStatus: decoded.profileStatus || 'Incomplete',
+    avatar: decoded.avatar,
+    status: decoded.status || 'active',
+    createdAt: decoded.createdAt,
+    nda_signed_version: decoded.nda_signed_version || null,
+    nda_signed_at: decoded.nda_signed_at || null,
+    _sortUpdatedAt: String(
+      decoded.updatedAt ||
+        docObj.updateTime ||
+        decoded.approvalDate ||
+        decoded.createdAt ||
+        ''
+    ),
+  };
+}
+
 async function fetchFirestoreUserByEmail(
   email: string,
   firebaseIdToken?: string
 ): Promise<Partial<StoredUser> | null> {
   if (!FIREBASE_PROJECT_ID) return null;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 4500);
+  const timeout = setTimeout(() => controller.abort(), 5500);
   try {
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
       FIREBASE_PROJECT_ID
@@ -613,7 +761,7 @@ async function fetchFirestoreUserByEmail(
               value: { stringValue: email.trim().toLowerCase() },
             },
           },
-          limit: 1,
+          limit: 10,
         },
       }),
       signal: controller.signal,
@@ -622,48 +770,28 @@ async function fetchFirestoreUserByEmail(
     if (!resp.ok) return null;
     const rows = (await resp.json()) as any[];
     if (!Array.isArray(rows) || rows.length === 0) return null;
-    const docObj = rows.find((r) => r && r.document && r.document.fields)?.document;
-    if (!docObj || !docObj.fields) return null;
+    const docs = rows.filter((r) => r && r.document && r.document.fields).map((r) => r.document);
+    if (docs.length === 0) return null;
 
-    const decoded: Record<string, any> = {};
-    for (const [k, v] of Object.entries(docObj.fields)) {
-      decoded[k] = decodeFirestoreField(v);
-    }
-    const docIdFromPath =
-      typeof docObj.name === 'string' ? docObj.name.split('/').pop() : undefined;
+    const candidates = docs.map((d) => decodeFirestoreUserDocument(d, email));
+    // Prefer active + approved (or legacy unset approvalStatus) over pending/rejected duplicates, then latest updatedAt
+    candidates.sort((a, b) => {
+      const score = (u: Partial<StoredUser>) => {
+        let s = 0;
+        if (u.status !== 'suspended') s += 100;
+        const app = u.approvalStatus || 'approved';
+        if (app === 'approved') s += 50;
+        else if (app === 'pending') s += 10;
+        if (u.nda_signed_version) s += 5;
+        return s;
+      };
+      const diff = score(b) - score(a);
+      if (diff !== 0) return diff;
+      return String(b._sortUpdatedAt || '').localeCompare(String(a._sortUpdatedAt || ''));
+    });
 
-    return {
-      id: decoded.id || docIdFromPath,
-      firstName: decoded.firstName,
-      lastName: decoded.lastName,
-      displayName: decoded.displayName,
-      email: decoded.email ? String(decoded.email).trim().toLowerCase() : email.trim().toLowerCase(),
-      phone: decoded.phone || '',
-      country: decoded.country || '',
-      languages: Array.isArray(decoded.languages) ? decoded.languages : [],
-      languageProficiency:
-        decoded.languageProficiency && typeof decoded.languageProficiency === 'object'
-          ? decoded.languageProficiency
-          : {},
-      skills: Array.isArray(decoded.skills) ? decoded.skills : [],
-      verifiedSkills: Array.isArray(decoded.verifiedSkills) ? decoded.verifiedSkills : undefined,
-      endorsedSkills: Array.isArray(decoded.endorsedSkills) ? decoded.endorsedSkills : undefined,
-      experience: decoded.experience || '',
-      cvLink: decoded.cvLink,
-      resumeUrl: decoded.resumeUrl,
-      role: 'contributor',
-      approvalStatus: decoded.approvalStatus,
-      approvalDate: decoded.approvalDate || undefined,
-      rejectionReason: decoded.rejectionReason || undefined,
-      isEmailVerified: decoded.isEmailVerified ?? decoded.emailVerified ?? true,
-      emailVerified: decoded.emailVerified ?? decoded.isEmailVerified ?? true,
-      profileStatus: decoded.profileStatus || 'Incomplete',
-      avatar: decoded.avatar,
-      status: decoded.status || 'active',
-      createdAt: decoded.createdAt,
-      nda_signed_version: decoded.nda_signed_version || null,
-      nda_signed_at: decoded.nda_signed_at || null,
-    };
+    const { _sortUpdatedAt: _, ...best } = candidates[0];
+    return best;
   } catch (err) {
     clearTimeout(timeout);
     console.warn('[Auth] Firestore user lookup error:', err);
@@ -763,7 +891,7 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
           ? fbProfile.approvalStatus || 'approved'
           : 'pending';
 
-        const created = await db.createUser({
+        const created = await db.upsertUser({
           id: fbProfile?.id || `usr-${Date.now().toString().slice(-5)}`,
           firstName: String(derivedFirst).trim(),
           lastName: String(derivedLast).trim(),
@@ -1020,12 +1148,19 @@ apiRouter.post('/auth/register', async (req: Request, res: Response) => {
       });
     }
 
-    // Check for existing registration in database - never automatically log in
+    // Check for existing registration in local DB OR Firestore - never create duplicates
     const existing = await db.getUserByEmail(normalizedEmail);
     if (existing) {
       return res.status(400).json({
         success: false,
-        message: 'An account with this email address already exists. Please log in.',
+        message: 'An account with this email address already exists. Please log in or reset your password.',
+      });
+    }
+    const existingInFirestore = await fetchFirestoreUserByEmail(normalizedEmail);
+    if (existingInFirestore) {
+      return res.status(400).json({
+        success: false,
+        message: 'An account with this email address already exists. Please log in or use Forgot Password.',
       });
     }
 
@@ -1316,6 +1451,55 @@ apiRouter.patch('/users/:id/verify-email', requireAuth, requireNdaSigned, async 
     res.json({ success: true, user: safeUser });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// POST /api/users/:id/reset-password - Set/reset a contributor's server password (Admin only)
+apiRouter.post('/users/:id/reset-password', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { newPassword } = req.body || {};
+    const cleanPass = String(newPassword || '');
+    if (cleanPass.trim().length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: 'Temporary password must be at least 6 characters long.',
+      });
+    }
+    let user = await db.getUserById(id);
+    if (!user && req.body?.email) {
+      user = await db.getUserByEmail(String(req.body.email));
+    }
+    if (!user && req.body?.email) {
+      const fbProfile = await fetchFirestoreUserByEmail(String(req.body.email));
+      if (fbProfile) {
+        user = await db.upsertUser({
+          ...fbProfile,
+          id: fbProfile.id || id,
+          email: String(req.body.email).trim().toLowerCase(),
+          approvalStatus: fbProfile.approvalStatus || 'approved',
+        });
+      }
+    }
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+    if (user.role === 'admin') {
+      return res.status(403).json({ success: false, message: 'Administrator password cannot be modified here.' });
+    }
+    const updated = await db.updateUser(user.id, {
+      password: hashPassword(cleanPass),
+      isEmailVerified: true,
+      emailVerified: true,
+    });
+    const { password: _, ...safeUser } = updated!;
+    return res.json({
+      success: true,
+      message: `Password updated for ${updated!.email}.`,
+      user: safeUser,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err.message });
   }
 });
 
@@ -2409,9 +2593,19 @@ apiRouter.get('/nda/status', requireAuth, async (req: Request, res: Response) =>
 });
 
 // GET /api/nda/active - Returns active NDA text/version + user's NDA status + prefill hints
+// While NDA enforcement is OFF, normal users cannot access /nda content (admins can still preview)
 apiRouter.get('/nda/active', requireAuth, async (req: Request, res: Response) => {
   try {
     const authUser = (req as any).authUser as StoredUser;
+    const enforcementEnabled = await db.getNdaEnforcementEnabled();
+    if (!enforcementEnabled && authUser.role !== 'admin') {
+      return res.status(404).json({
+        success: false,
+        code: 'NDA_DISABLED',
+        message: 'Mandatory NDA signing is currently disabled.',
+      });
+    }
+
     const activeNda = await db.getActiveNdaVersion();
     const ndaStatus = await db.getNdaStatusForUser(authUser);
     const priorSig = await db.getUserNdaSignature(authUser.id);
@@ -2454,6 +2648,14 @@ apiRouter.get('/nda/active', requireAuth, async (req: Request, res: Response) =>
 apiRouter.post('/nda/sign', requireAuth, rateLimitNdaSign, async (req: Request, res: Response) => {
   try {
     const authUser = (req as any).authUser as StoredUser;
+    const enforcementEnabled = await db.getNdaEnforcementEnabled();
+    if (!enforcementEnabled) {
+      return res.status(403).json({
+        success: false,
+        code: 'NDA_DISABLED',
+        message: 'Mandatory NDA signing has been turned off. Redirecting to dashboard.',
+      });
+    }
 
     if (authUser.role !== 'admin') {
       const approval = authUser.approvalStatus || 'approved';
@@ -2720,15 +2922,16 @@ apiRouter.get('/nda/my-pdf', requireAuth, async (req: Request, res: Response) =>
   }
 });
 
-// GET /api/nda/admin/overview - Admin compliance overview, unsigned counts, versions & settings
+// GET /api/nda/admin/overview - Admin compliance overview, unsigned counts, versions, master switch & audit logs
 apiRouter.get('/nda/admin/overview', requireAdmin, async (_req: Request, res: Response) => {
   try {
-    const [activeVersion, versions, settings, allUsers, allSignatures] = await Promise.all([
+    const [activeVersion, versions, settings, allUsers, allSignatures, auditLogs] = await Promise.all([
       db.getActiveNdaVersion(),
       db.getNdaVersions(),
       db.getNdaSettings(),
       db.getUsers(),
       db.getAllNdaSignatures(),
+      db.getNdaSettingAuditLogs(),
     ]);
 
     const sigByUser = new Map<string, typeof allSignatures>();
@@ -2742,12 +2945,13 @@ apiRouter.get('/nda/admin/overview', requireAdmin, async (_req: Request, res: Re
     let unsignedCount = 0;
     let needsResignCount = 0;
     let exemptCount = 0;
+    let willRequireSignatureCount = 0;
 
     const users = allUsers.map((u) => {
       const userSigs = sigByUser.get(u.id) || [];
       const activeSig = userSigs.find((s) => s.nda_version === activeVersion.version);
       const latestSig = activeSig || userSigs[0];
-      const isExempt = u.role === 'admin' && !settings.require_admin_nda;
+      const isExempt = u.role === 'admin';
 
       let complianceStatus: 'signed' | 'not_signed' | 'needs_resign' | 'exempt';
       if (isExempt) {
@@ -2760,9 +2964,15 @@ apiRouter.get('/nda/admin/overview', requireAdmin, async (_req: Request, res: Re
         complianceStatus = 'needs_resign';
         needsResignCount++;
         unsignedCount++;
+        if ((u.approvalStatus || 'approved') !== 'rejected') {
+          willRequireSignatureCount++;
+        }
       } else {
         complianceStatus = 'not_signed';
         unsignedCount++;
+        if ((u.approvalStatus || 'approved') !== 'rejected') {
+          willRequireSignatureCount++;
+        }
       }
 
       return {
@@ -2807,8 +3017,10 @@ apiRouter.get('/nda/admin/overview', requireAdmin, async (_req: Request, res: Re
         unsignedCount,
         needsResignCount,
         exemptCount,
+        willRequireSignatureCount,
       },
       users,
+      auditLogs,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
@@ -2818,9 +3030,8 @@ apiRouter.get('/nda/admin/overview', requireAdmin, async (_req: Request, res: Re
 // GET /api/nda/admin/export-csv - Export NDA compliance table cleanly (never exports CNIC/DOB/address/signature image)
 apiRouter.get('/nda/admin/export-csv', requireAdmin, async (_req: Request, res: Response) => {
   try {
-    const [activeVersion, settings, allUsers, allSignatures] = await Promise.all([
+    const [activeVersion, allUsers, allSignatures] = await Promise.all([
       db.getActiveNdaVersion(),
-      db.getNdaSettings(),
       db.getUsers(),
       db.getAllNdaSignatures(),
     ]);
@@ -2848,7 +3059,7 @@ apiRouter.get('/nda/admin/export-csv', requireAdmin, async (_req: Request, res: 
       const userSigs = sigByUser.get(u.id) || [];
       const activeSig = userSigs.find((s) => s.nda_version === activeVersion.version);
       const latestSig = activeSig || userSigs[0];
-      const isExempt = u.role === 'admin' && !settings.require_admin_nda;
+      const isExempt = u.role === 'admin';
       const ndaStatus = isExempt
         ? 'Exempt (Admin)'
         : activeSig || u.nda_signed_version === activeVersion.version
@@ -2907,7 +3118,7 @@ apiRouter.get('/nda/admin/signatures/:id/pdf', requireAdmin, async (req: Request
   }
 });
 
-// POST /api/nda/admin/versions - Publish a new active NDA version (triggers re-sign for all users)
+// POST /api/nda/admin/versions - Publish a new active NDA version (triggers re-sign for all users when ON)
 apiRouter.post('/nda/admin/versions', requireAdmin, async (req: Request, res: Response) => {
   try {
     const authUser = (req as any).authUser as StoredUser;
@@ -2921,7 +3132,7 @@ apiRouter.post('/nda/admin/versions', requireAdmin, async (req: Request, res: Re
     });
     return res.json({
       success: true,
-      message: `Published NDA v${created.version}. All required users must re-sign on their next request.`,
+      message: `Published NDA v${created.version}. All non-admin users must re-sign when NDA enforcement is ON.`,
       version: created,
     });
   } catch (err: any) {
@@ -2929,19 +3140,37 @@ apiRouter.post('/nda/admin/versions', requireAdmin, async (req: Request, res: Re
   }
 });
 
-// PATCH /api/nda/admin/settings - Toggle admin NDA exemption
-apiRouter.patch('/nda/admin/settings', requireAdmin, async (req: Request, res: Response) => {
+// PATCH /api/nda/admin/settings - Top-level admin ON/OFF master switch for mandatory NDA enforcement
+apiRouter.patch('/nda/admin/settings', requireTopLevelAdmin, async (req: Request, res: Response) => {
   try {
     const authUser = (req as any).authUser as StoredUser;
-    const { requireAdminNda, require_admin_nda } = req.body || {};
-    const nextVal = Boolean(require_admin_nda ?? requireAdminNda);
-    const settings = await db.updateNdaSettings(nextVal, authUser.email);
+    const body = req.body || {};
+    if (typeof body.nda_enforcement_enabled !== 'boolean') {
+      return res.status(400).json({
+        success: false,
+        message: 'Field "nda_enforcement_enabled" must be a boolean (true or false).',
+      });
+    }
+
+    const forwardedFor = req.headers['x-forwarded-for'];
+    const clientIp =
+      (typeof forwardedFor === 'string' ? forwardedFor.split(',')[0].trim() : '') ||
+      req.ip ||
+      'unknown';
+
+    const { settings, auditEntry } = await db.updateNdaEnforcementSetting(
+      body.nda_enforcement_enabled,
+      authUser.id,
+      clientIp
+    );
+
     return res.json({
       success: true,
       settings,
-      message: nextVal
-        ? 'Admins are now required to sign the active NDA.'
-        : 'Admin accounts are now exempt from NDA signing.',
+      auditEntry,
+      message: settings.nda_enforcement_enabled
+        ? 'Mandatory NDA enforcement turned ON. Unsigned non-admin contributors will be required to sign on their next request.'
+        : 'Mandatory NDA enforcement turned OFF. Contributors can access their dashboard without NDA prompts; existing signatures are preserved.',
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
@@ -2984,7 +3213,6 @@ export async function ndaPageGuardMiddleware(req: Request, res: Response, next: 
   if (req.method !== 'GET') return next();
   const reqPath = req.path || '/';
   if (
-    reqPath === '/nda' ||
     reqPath.startsWith('/api') ||
     reqPath.startsWith('/assets') ||
     reqPath.startsWith('/@') ||
@@ -2999,6 +3227,25 @@ export async function ndaPageGuardMiddleware(req: Request, res: Response, next: 
     return next();
   }
   try {
+    await ensureDbReady();
+    // Always check master NDA toggle first
+    const enforcementEnabled = await db.getNdaEnforcementEnabled();
+    if (!enforcementEnabled) {
+      // While OFF, /nda is hidden from normal users (admins can still preview it)
+      if (reqPath === '/nda') {
+        const user = await resolveAuthenticatedUser(req);
+        if (user?.role === 'admin') {
+          return next();
+        }
+        return res.redirect(302, '/');
+      }
+      return next();
+    }
+
+    if (reqPath === '/nda') {
+      return next();
+    }
+
     const user = await resolveAuthenticatedUser(req);
     if (user) {
       const approved = user.role === 'admin' || (user.approvalStatus || 'approved') === 'approved';

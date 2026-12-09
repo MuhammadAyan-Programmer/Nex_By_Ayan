@@ -14,6 +14,8 @@ import {
   X,
   RefreshCw,
   ShieldAlert,
+  Power,
+  History,
 } from 'lucide-react';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
@@ -30,8 +32,12 @@ async function parseJsonSafe(res: Response): Promise<any> {
   }
 }
 
-export const AdminNDAView: React.FC = () => {
-  const { authToken } = useApp();
+interface AdminNDAViewProps {
+  onPreviewNda?: () => void;
+}
+
+export const AdminNDAView: React.FC<AdminNDAViewProps> = ({ onPreviewNda }) => {
+  const { authToken, refreshNdaStatus } = useApp();
 
   const [overview, setOverview] = useState<AdminNdaOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -41,8 +47,9 @@ export const AdminNDAView: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'signed' | 'not_signed' | 'needs_resign' | 'exempt'>('all');
 
-  // Admin exemption toggle loading
-  const [togglingAdminSetting, setTogglingAdminSetting] = useState(false);
+  // Master NDA ON/OFF toggle state + Turn-ON Confirmation dialog
+  const [togglingEnforcement, setTogglingEnforcement] = useState(false);
+  const [isConfirmEnableOpen, setIsConfirmEnableOpen] = useState(false);
 
   // Publish New NDA Version modal
   const [isPublishModalOpen, setIsPublishModalOpen] = useState(false);
@@ -83,14 +90,12 @@ export const AdminNDAView: React.FC = () => {
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
-    setTimeout(() => setToastMsg(null), 4000);
+    setTimeout(() => setToastMsg(null), 5000);
   };
 
-  const handleToggleAdminExempt = async () => {
-    if (!overview) return;
-    setTogglingAdminSetting(true);
+  const applyEnforcementToggle = async (nextEnabled: boolean) => {
+    setTogglingEnforcement(true);
     setErrorMsg(null);
-    const nextRequireAdmin = !overview.settings.require_admin_nda;
     try {
       const res = await fetch(`${API_BASE}/api/nda/admin/settings`, {
         method: 'PATCH',
@@ -99,18 +104,31 @@ export const AdminNDAView: React.FC = () => {
           'Content-Type': 'application/json',
           ...authHeaders(),
         },
-        body: JSON.stringify({ require_admin_nda: nextRequireAdmin }),
+        body: JSON.stringify({ nda_enforcement_enabled: nextEnabled }),
       });
       const data = await parseJsonSafe(res);
       if (!res.ok || !data?.success) {
-        throw new Error(data?.message || 'Failed to update admin NDA setting.');
+        throw new Error(data?.message || 'Failed to update NDA enforcement setting.');
       }
+      setIsConfirmEnableOpen(false);
       showToast(data.message);
-      await loadOverview();
+      await Promise.all([loadOverview(), refreshNdaStatus()]);
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Unable to update admin exemption setting.');
+      setErrorMsg(err?.message || 'Unable to update NDA enforcement setting.');
     } finally {
-      setTogglingAdminSetting(false);
+      setTogglingEnforcement(false);
+    }
+  };
+
+  const handleMasterToggleClick = () => {
+    if (!overview || togglingEnforcement) return;
+    const isCurrentlyOn = overview.settings.nda_enforcement_enabled === true;
+    if (isCurrentlyOn) {
+      // Turning OFF works in one click with no data loss
+      applyEnforcementToggle(false);
+    } else {
+      // Turning ON opens confirmation dialog with count of users who will have to sign
+      setIsConfirmEnableOpen(true);
     }
   };
 
@@ -259,6 +277,17 @@ export const AdminNDAView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onPreviewNda && (
+            <button
+              type="button"
+              onClick={onPreviewNda}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg cursor-pointer"
+            >
+              <Eye className="w-3.5 h-3.5 text-purple-600" />
+              Preview NDA Page
+            </button>
+          )}
+
           <button
             type="button"
             onClick={loadOverview}
@@ -305,7 +334,85 @@ export const AdminNDAView: React.FC = () => {
         </div>
       )}
 
-      {/* Top Metrics & Admin Setting */}
+      {/* Single ON/OFF Master Switch Card */}
+      {overview && (
+        <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 shadow-2xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h2 className="text-sm font-bold text-slate-900">
+                Mandatory NDA Enforcement
+              </h2>
+              <span
+                id="nda-enforcement-status-badge"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded text-[11px] font-extrabold uppercase tracking-wider ${
+                  overview.settings.nda_enforcement_enabled
+                    ? 'bg-red-600 text-white border border-red-700'
+                    : 'bg-slate-200 text-slate-700 border border-slate-300'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    overview.settings.nda_enforcement_enabled ? 'bg-white' : 'bg-slate-500'
+                  }`}
+                />
+                {overview.settings.nda_enforcement_enabled ? 'ON' : 'OFF'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-600 max-w-2xl">
+              {overview.settings.nda_enforcement_enabled
+                ? `Active: Every unsigned non-admin contributor must sign NDA v${overview.activeVersion.version} before accessing their dashboard or APIs. Admins are exempt.`
+                : 'Off (Default): Contributors are not prompted to sign the NDA and have normal access to login, registration, and dashboard. Saved signatures stay preserved.'}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              id="btn-nda-master-toggle"
+              role="switch"
+              aria-checked={overview.settings.nda_enforcement_enabled}
+              disabled={togglingEnforcement}
+              onClick={handleMasterToggleClick}
+              className={`relative inline-flex h-8 w-16 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-60 ${
+                overview.settings.nda_enforcement_enabled
+                  ? 'bg-red-600 border-red-700'
+                  : 'bg-slate-300 border-slate-400'
+              }`}
+              title={
+                overview.settings.nda_enforcement_enabled
+                  ? 'Turn NDA Enforcement OFF (One click, no data loss)'
+                  : 'Turn NDA Enforcement ON'
+              }
+            >
+              <span
+                className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${
+                  overview.settings.nda_enforcement_enabled ? 'translate-x-9' : 'translate-x-1'
+                }`}
+              />
+            </button>
+
+            <button
+              type="button"
+              disabled={togglingEnforcement}
+              onClick={handleMasterToggleClick}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                overview.settings.nda_enforcement_enabled
+                  ? 'bg-slate-900 hover:bg-slate-800 text-white'
+                  : 'bg-red-600 hover:bg-red-700 text-white'
+              }`}
+            >
+              <Power className="w-3.5 h-3.5" />
+              {togglingEnforcement
+                ? 'Updating...'
+                : overview.settings.nda_enforcement_enabled
+                ? 'Turn OFF'
+                : 'Turn ON'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Top Metrics */}
       {overview && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-2xs space-y-1">
@@ -349,33 +456,15 @@ export const AdminNDAView: React.FC = () => {
             </p>
           </div>
 
-          <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-2xs space-y-2">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
-              Admin Exemption Setting
+          <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-2xs space-y-1">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              Admin Accounts
             </span>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-800">
-                {overview.settings.require_admin_nda ? 'Admins Must Sign' : 'Admins Exempt'}
-              </span>
-              <button
-                type="button"
-                disabled={togglingAdminSetting}
-                onClick={handleToggleAdminExempt}
-                className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
-                  overview.settings.require_admin_nda
-                    ? 'bg-amber-100 text-amber-900 hover:bg-amber-200 border border-amber-300'
-                    : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200'
-                }`}
-              >
-                {togglingAdminSetting
-                  ? 'Updating...'
-                  : overview.settings.require_admin_nda
-                  ? 'Make Admins Exempt'
-                  : 'Require Admin NDA'}
-              </button>
+            <div className="text-2xl font-bold text-slate-900">
+              {overview.counts.exemptCount} Exempt
             </div>
-            <p className="text-[10px] text-slate-500">
-              Default: Admin accounts are exempt ({overview.counts.exemptCount} exempt).
+            <p className="text-[11px] text-slate-500">
+              Admins are always exempt from NDA gate.
             </p>
           </div>
         </div>
@@ -534,6 +623,136 @@ export const AdminNDAView: React.FC = () => {
         </div>
       </div>
 
+      {/* Master Switch Audit Log Table */}
+      {overview && (
+        <div className="bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
+          <div className="p-4 border-b border-slate-100 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <History className="w-4 h-4 text-slate-500" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                NDA Enforcement Toggle Audit Log
+              </h3>
+            </div>
+            <span className="text-[11px] text-slate-500">
+              {(overview.auditLogs || []).length} recorded changes
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="bg-slate-50 text-slate-500 uppercase text-[10px] tracking-wider border-b border-slate-200">
+                <tr>
+                  <th className="py-2.5 px-4 font-bold">Timestamp (UTC)</th>
+                  <th className="py-2.5 px-4 font-bold">Admin ID</th>
+                  <th className="py-2.5 px-4 font-bold">Old Value</th>
+                  <th className="py-2.5 px-4 font-bold">New Value</th>
+                  <th className="py-2.5 px-4 font-bold">IP Address</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {!overview.auditLogs || overview.auditLogs.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-6 text-center text-slate-400">
+                      No toggle changes recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  overview.auditLogs.map((entry) => (
+                    <tr key={entry.id} className="hover:bg-slate-50/70">
+                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-700">
+                        {new Date(entry.timestamp).toISOString().replace('T', ' ').slice(0, 19)} UTC
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-700">
+                        {entry.admin_id}
+                      </td>
+                      <td className="py-2.5 px-4">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            entry.old_value
+                              ? 'bg-red-100 text-red-700'
+                              : 'bg-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {entry.old_value ? 'ON' : 'OFF'}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            entry.new_value
+                              ? 'bg-red-600 text-white'
+                              : 'bg-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {entry.new_value ? 'ON' : 'OFF'}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500">
+                        {entry.ip}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal for Turning NDA ON */}
+      {isConfirmEnableOpen && overview && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="p-5 bg-red-600 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <ShieldAlert className="w-5 h-5" />
+                <h3 className="text-base font-bold">Enable Mandatory NDA Enforcement?</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsConfirmEnableOpen(false)}
+                className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs text-slate-700">
+              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-amber-950 font-medium">
+                <strong className="text-base font-extrabold block mb-1">
+                  {overview.counts.willRequireSignatureCount ?? overview.counts.unsignedCount}{' '}
+                  {(overview.counts.willRequireSignatureCount ?? overview.counts.unsignedCount) === 1
+                    ? 'user'
+                    : 'users'}{' '}
+                  will be required to sign NDA v{overview.activeVersion.version}.
+                </strong>
+                All existing and newly approved non-admin users who have not signed v{overview.activeVersion.version} will be prompted to sign on their next login or request.
+              </div>
+              <p className="text-slate-500 leading-relaxed">
+                Admin accounts remain exempt. Contributors who already signed v{overview.activeVersion.version} will not be asked again. You can turn this OFF anytime in one click with zero data loss.
+              </p>
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setIsConfirmEnableOpen(false)}
+                  disabled={togglingEnforcement}
+                  className="px-4 py-2 font-semibold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  id="btn-confirm-enable-nda"
+                  disabled={togglingEnforcement}
+                  onClick={() => applyEnforcementToggle(true)}
+                  className="px-5 py-2 font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {togglingEnforcement ? 'Enabling...' : 'Confirm & Turn NDA ON'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Publish New NDA Version Modal */}
       {isPublishModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
@@ -544,7 +763,7 @@ export const AdminNDAView: React.FC = () => {
                 <div>
                   <h3 className="text-base font-bold">Publish New NDA Version</h3>
                   <p className="text-[11px] text-slate-300">
-                    All active contributors will be required to re-sign once on their next request.
+                    All active contributors will be required to re-sign once when NDA enforcement is ON.
                   </p>
                 </div>
               </div>

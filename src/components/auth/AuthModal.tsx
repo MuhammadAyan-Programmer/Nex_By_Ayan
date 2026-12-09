@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
-import { X, CheckCircle2, Mail, Lock, ArrowRight, Eye, EyeOff, ShieldCheck, Clock, AlertTriangle } from 'lucide-react';
+import { X, CheckCircle2, Mail, Lock, ArrowRight, Eye, EyeOff, Clock, AlertTriangle, KeyRound, ArrowLeft } from 'lucide-react';
 import { LogoIcon } from '../common/Logo';
 import { CountrySelect } from '../common/CountrySelect';
 
@@ -22,10 +22,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   isOpen,
   onClose,
   initialMode = 'login',
-  onOpenVerification,
 }) => {
-  const { login, register } = useApp();
-  const [mode, setMode] = useState<'login' | 'register'>(initialMode);
+  const { login, register, sendPasswordReset } = useApp();
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot'>(initialMode);
 
   // Form states
   const [email, setEmail] = useState('');
@@ -36,16 +35,29 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [country, setCountry] = useState('United States');
   const [primaryLanguage, setPrimaryLanguage] = useState('English');
   const [error, setError] = useState<string | null>(null);
+  const [resetNotice, setResetNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [regSuccessNotice, setRegSuccessNotice] = useState<{ email: string } | null>(null);
   const [isPendingApprovalError, setIsPendingApprovalError] = useState(false);
   const [isRejectedError, setIsRejectedError] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setMode(initialMode);
+      setError(null);
+      setResetNotice(null);
+      setIsPendingApprovalError(false);
+      setIsRejectedError(false);
+      setRegSuccessNotice(null);
+    }
+  }, [isOpen, initialMode]);
 
   if (!isOpen) return null;
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setResetNotice(null);
     setIsPendingApprovalError(false);
     setIsRejectedError(false);
     const cleanEmail = email.trim().toLowerCase();
@@ -76,6 +88,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setResetNotice(null);
     setIsPendingApprovalError(false);
     setIsRejectedError(false);
     const cleanEmail = email.trim().toLowerCase();
@@ -96,11 +109,29 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setLoading(false);
 
     if (res.success) {
-      // Admin Approval Flow: Account created in Pending Approval status
       setRegSuccessNotice({ email: cleanEmail });
       return;
     } else {
       setError(res.message || 'Registration failed.');
+    }
+  };
+
+  const handleForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setResetNotice(null);
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) {
+      setError('Please enter your registered email address.');
+      return;
+    }
+    setLoading(true);
+    const res = await sendPasswordReset(cleanEmail);
+    setLoading(false);
+    if (res.success) {
+      setResetNotice(res.message);
+    } else {
+      setError(res.message);
     }
   };
 
@@ -166,6 +197,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </div>
         ) : (
           <div className="p-6 bg-white overflow-y-auto">
+            {resetNotice && (
+              <div className="mb-4 p-3 text-xs font-medium rounded-lg text-emerald-900 bg-emerald-50 border border-emerald-200 flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                <div>
+                  <p>{resetNotice}</p>
+                  <p className="text-[11px] text-emerald-700 mt-1">
+                    If you do not receive an email within a few minutes, contact an administrator to restore your login password.
+                  </p>
+                </div>
+              </div>
+            )}
+
             {error && (
               <div
                 className={`mb-4 p-3 text-xs font-medium rounded-lg flex items-start justify-between gap-2 ${
@@ -196,21 +239,50 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       <p className="text-[11px] text-rose-700 leading-relaxed">{error}</p>
                     </div>
                   ) : (
-                    <p>{error}</p>
+                    <>
+                      <p>{error}</p>
+                      {mode === 'login' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMode('forgot');
+                            setError(null);
+                            setResetNotice(null);
+                          }}
+                          className="mt-1.5 text-xs font-bold text-indigo-700 hover:text-indigo-900 underline block cursor-pointer"
+                        >
+                          Forgot your password? Reset via email →
+                        </button>
+                      )}
+                    </>
                   )}
                   {error.toLowerCase().includes('already exists') && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMode('login');
-                        setError(null);
-                        setIsPendingApprovalError(false);
-                        setIsRejectedError(false);
-                      }}
-                      className="mt-1.5 text-xs font-bold text-indigo-700 hover:text-indigo-900 underline block"
-                    >
-                      Click here to Sign In with this email →
-                    </button>
+                    <div className="mt-1.5 flex flex-wrap gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode('login');
+                          setError(null);
+                          setIsPendingApprovalError(false);
+                          setIsRejectedError(false);
+                        }}
+                        className="text-xs font-bold text-indigo-700 hover:text-indigo-900 underline cursor-pointer"
+                      >
+                        Sign In with this email →
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode('forgot');
+                          setError(null);
+                          setIsPendingApprovalError(false);
+                          setIsRejectedError(false);
+                        }}
+                        className="text-xs font-bold text-slate-700 hover:text-slate-900 underline cursor-pointer"
+                      >
+                        Reset Password
+                      </button>
+                    </div>
                   )}
                 </div>
                 <button
@@ -228,7 +300,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             )}
 
             {mode === 'login' ? (
-              /* UNIFIED LOGIN: ONLY Email, Password, and [LOGIN] */
               <form onSubmit={handleLoginSubmit} className="space-y-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-800 mb-1.5">
@@ -248,9 +319,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-800 mb-1.5">
-                    Password
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-xs font-semibold text-slate-800">
+                      Password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('forgot');
+                        setError(null);
+                        setResetNotice(null);
+                      }}
+                      className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 hover:underline cursor-pointer"
+                    >
+                      Forgot password?
+                    </button>
+                  </div>
                   <div className="relative">
                     <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-3" />
                     <input
@@ -275,7 +359,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <button
                   type="submit"
                   disabled={loading}
-                  className="w-full mt-3 flex items-center justify-center gap-2 py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-lg shadow-sm transition-colors disabled:opacity-50"
+                  className="w-full mt-3 flex items-center justify-center gap-2 py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-lg shadow-sm transition-colors disabled:opacity-50 cursor-pointer"
                 >
                   {loading ? 'Signing In...' : 'LOGIN'}
                 </button>
@@ -288,12 +372,60 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       onClick={() => {
                         setMode('register');
                         setError(null);
+                        setResetNotice(null);
                       }}
-                      className="text-indigo-600 font-semibold hover:text-indigo-700 hover:underline ml-1"
+                      className="text-indigo-600 font-semibold hover:text-indigo-700 hover:underline ml-1 cursor-pointer"
                     >
                       Create Account
                     </button>
                   </p>
+                </div>
+              </form>
+            ) : mode === 'forgot' ? (
+              <form onSubmit={handleForgotSubmit} className="space-y-4">
+                <div className="flex items-center gap-2 text-slate-900">
+                  <KeyRound className="w-4 h-4 text-indigo-600" />
+                  <h4 className="text-sm font-bold">Reset Your Password</h4>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Enter the email address associated with your approved Nexora Workforce account. We will send a password reset link so you can set a new password and sign in immediately.
+                </p>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-800 mb-1.5">
+                    Email Address
+                  </label>
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-slate-500 absolute left-3 top-3" />
+                    <input
+                      type="email"
+                      required
+                      placeholder="name@example.com"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      className="w-full pl-9 pr-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 shadow-xs placeholder:text-slate-400"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-lg shadow-sm transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {loading ? 'Sending Reset Link...' : 'Send Password Reset Link'}
+                </button>
+                <div className="pt-3 border-t border-slate-100 text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('login');
+                      setError(null);
+                      setResetNotice(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-indigo-700 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Back to Sign In
+                  </button>
                 </div>
               </form>
             ) : (
@@ -345,14 +477,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <label className="block text-xs font-semibold text-slate-800 mb-1">
                     Password *
                   </label>
-                  <input
-                    type="password"
-                    required
-                    placeholder="Create Password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 shadow-xs"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      placeholder="Create Password (min. 6 characters)"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      className="w-full px-3 pr-10 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-600 focus:border-indigo-600 shadow-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 focus:outline-none"
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
@@ -385,7 +527,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <button
                     type="submit"
                     disabled={loading}
-                    className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-lg shadow-sm transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+                    className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-lg shadow-sm transition-colors flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
                   >
                     {loading ? 'Creating Account...' : 'Register'}
                     <ArrowRight className="w-4 h-4" />
@@ -400,8 +542,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       onClick={() => {
                         setMode('login');
                         setError(null);
+                        setResetNotice(null);
                       }}
-                      className="text-indigo-600 font-semibold hover:text-indigo-700 hover:underline ml-1"
+                      className="text-indigo-600 font-semibold hover:text-indigo-700 hover:underline ml-1 cursor-pointer"
                     >
                       Sign In
                     </button>
